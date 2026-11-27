@@ -8,6 +8,181 @@ use crate::{
     parser::{self, ElementRangeParseError},
 };
 
+/// Whether an adduct term adds to or removes from the neutral molecule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdductTermSign {
+    Add,
+    Remove,
+}
+
+/// One signed, possibly repeated formula in an adduct description.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdductTerm {
+    sign: AdductTermSign,
+    count: std::num::NonZeroU16,
+    formula: Formula,
+}
+
+impl AdductTerm {
+    pub fn new(sign: AdductTermSign, count: u16, formula: Formula) -> Result<Self, AdductError> {
+        let count = std::num::NonZeroU16::new(count).ok_or(AdductError::ZeroTermCount)?;
+        Ok(Self {
+            sign,
+            count,
+            formula,
+        })
+    }
+
+    pub fn sign(&self) -> AdductTermSign {
+        self.sign
+    }
+
+    pub fn count(&self) -> u16 {
+        self.count.get()
+    }
+
+    pub fn formula(&self) -> &Formula {
+        &self.formula
+    }
+}
+
+/// The neutral-molecule multiplier and ordered composition changes for an ion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Adduct {
+    molecules: std::num::NonZeroU8,
+    terms: Vec<AdductTerm>,
+}
+
+impl Adduct {
+    pub fn new(molecules: u8, terms: Vec<AdductTerm>) -> Result<Self, AdductError> {
+        let molecules =
+            std::num::NonZeroU8::new(molecules).ok_or(AdductError::ZeroMoleculeCount)?;
+        Ok(Self { molecules, terms })
+    }
+
+    pub fn molecules(&self) -> u8 {
+        self.molecules.get()
+    }
+
+    pub fn terms(&self) -> &[AdductTerm] {
+        &self.terms
+    }
+
+    /// Derives the neutral formula from a complete ion composition.
+    ///
+    /// Adduct terms describe elemental changes; the charge and electron-mass
+    /// correction remain on `Ion`.
+    pub fn neutral_formula(&self, ion: &Ion) -> Result<Formula, AdductError> {
+        let mut atom_counts = ion.formula().atom_counts().to_vec();
+        for term in &self.terms {
+            for term_count in term.formula.atom_counts() {
+                let delta = term_count
+                    .count
+                    .checked_mul(i32::from(term.count()))
+                    .ok_or(AdductError::AtomCountOverflow)?;
+                let delta = match term.sign {
+                    AdductTermSign::Add => delta,
+                    AdductTermSign::Remove => {
+                        delta.checked_neg().ok_or(AdductError::AtomCountOverflow)?
+                    }
+                };
+                let neutral_delta = delta.checked_neg().ok_or(AdductError::AtomCountOverflow)?;
+                if let Some(existing) = atom_counts
+                    .iter_mut()
+                    .find(|count| count.atom == term_count.atom)
+                {
+                    existing.count = existing
+                        .count
+                        .checked_add(neutral_delta)
+                        .ok_or(AdductError::AtomCountOverflow)?;
+                } else {
+                    atom_counts.push(AtomCount {
+                        atom: term_count.atom,
+                        count: neutral_delta,
+                    });
+                }
+            }
+        }
+
+        atom_counts.retain(|count| count.count != 0);
+        for count in &mut atom_counts {
+            if count.count < 0 {
+                return Err(AdductError::NegativeNeutralAtomCount);
+            }
+            if count.count % i32::from(self.molecules()) != 0 {
+                return Err(AdductError::NeutralAtomCountNotDivisible);
+            }
+            count.count /= i32::from(self.molecules());
+        }
+        sort_by_hill_order(&mut atom_counts);
+        Formula::from_atom_counts(atom_counts).map_err(|_| AdductError::EmptyNeutralFormula)
+    }
+}
+
+/// A chemical interpretation of an ion, optionally linked to its neutral molecule.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Assignment {
+    ion: Ion,
+    adduct: Option<Adduct>,
+}
+
+impl Assignment {
+    /// Creates an assignment and validates that its adduct can derive a neutral formula.
+    pub fn new(ion: Ion, adduct: Option<Adduct>) -> Result<Self, AdductError> {
+        if let Some(adduct) = &adduct {
+            adduct.neutral_formula(&ion)?;
+        }
+        Ok(Self { ion, adduct })
+    }
+
+    pub fn ion(&self) -> &Ion {
+        &self.ion
+    }
+
+    pub fn adduct(&self) -> Option<&Adduct> {
+        self.adduct.as_ref()
+    }
+
+    /// Returns `None` when the neutral formula is not known.
+    pub fn neutral_formula(&self) -> Result<Option<Formula>, AdductError> {
+        self.adduct
+            .as_ref()
+            .map(|adduct| adduct.neutral_formula(&self.ion))
+            .transpose()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdductError {
+    ZeroMoleculeCount,
+    ZeroTermCount,
+    AtomCountOverflow,
+    NegativeNeutralAtomCount,
+    NeutralAtomCountNotDivisible,
+    EmptyNeutralFormula,
+}
+
+impl std::fmt::Display for AdductError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroMoleculeCount => {
+                f.write_str("adduct molecule count must be greater than zero")
+            }
+            Self::ZeroTermCount => f.write_str("adduct term count must be greater than zero"),
+            Self::AtomCountOverflow => f.write_str("adduct atom count overflowed"),
+            Self::NegativeNeutralAtomCount => {
+                f.write_str("adduct leaves a negative neutral atom count")
+            }
+            Self::NeutralAtomCountNotDivisible => {
+                f.write_str("adduct atom counts are not divisible by the molecule count")
+            }
+            Self::EmptyNeutralFormula => f.write_str("adduct produces an empty neutral formula"),
+        }
+    }
+}
+
+impl std::error::Error for AdductError {}
+
 /// Inclusive count bounds for one selected isotope, defaulting to the most-abundant isotope.
 /// Ranges for different isotopes of the same element have independent counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,7 +312,7 @@ impl MassTolerance {
     }
 }
 
-/// An ion assigned to one observed m/z, or a neutral mass for [`Charge::Neutral`].
+/// A chemical assignment matched to one observed m/z, or a neutral mass for [`Charge::Neutral`].
 ///
 /// The calculated m/z is cached at construction; signed errors are derived on demand.
 ///
@@ -156,7 +331,7 @@ impl MassTolerance {
 /// ```
 #[derive(Clone, Debug)]
 pub struct MassAssignment {
-    ion: Ion,
+    assignment: Assignment,
     observed_mz: f64,
     calculated_mz: f64,
 }
@@ -167,18 +342,30 @@ impl MassAssignment {
     /// Both observed and calculated m/z must be finite and greater than zero.
     /// Zero-magnitude positive or negative charges must use [`Charge::Neutral`] instead.
     pub fn new(ion: Ion, observed_mz: f64) -> Result<Self, MassAssignmentError> {
+        let assignment = Assignment { ion, adduct: None };
+        Self::with_assignment(assignment, observed_mz)
+    }
+
+    /// Creates a measurement-specific match from a chemical assignment.
+    pub fn with_assignment(
+        assignment: Assignment,
+        observed_mz: f64,
+    ) -> Result<Self, MassAssignmentError> {
         if !observed_mz.is_finite() || observed_mz <= 0.0 {
             return Err(MassAssignmentError::InvalidObservedMz);
         }
-        if matches!(ion.charge(), Charge::Positive(0) | Charge::Negative(0)) {
+        if matches!(
+            assignment.ion().charge(),
+            Charge::Positive(0) | Charge::Negative(0)
+        ) {
             return Err(MassAssignmentError::InvalidCharge);
         }
-        let calculated_mz = ion.mass_to_charge();
+        let calculated_mz = assignment.ion().mass_to_charge();
         if !calculated_mz.is_finite() || calculated_mz <= 0.0 {
             return Err(MassAssignmentError::InvalidCalculatedMz);
         }
         Ok(Self {
-            ion,
+            assignment,
             observed_mz,
             calculated_mz,
         })
@@ -186,7 +373,12 @@ impl MassAssignment {
 
     /// Returns the complete ion composition and charge.
     pub fn ion(&self) -> &Ion {
-        &self.ion
+        self.assignment.ion()
+    }
+
+    /// Returns the chemical interpretation matched to this measurement.
+    pub fn assignment(&self) -> &Assignment {
+        &self.assignment
     }
 
     /// Returns the measured m/z, or measured mass for a neutral assignment.
@@ -347,10 +539,7 @@ pub fn assign_mass(
 }
 
 /// Compares two mass assignments based on their error in daltons and then by their formula.
-fn compare_assignments(
-    a: &MassAssignment,
-    b: &MassAssignment,
-) -> std::cmp::Ordering {
+fn compare_assignments(a: &MassAssignment, b: &MassAssignment) -> std::cmp::Ordering {
     a.error_da()
         .abs()
         .total_cmp(&b.error_da().abs())
@@ -471,6 +660,106 @@ mod tests {
             .iter()
             .map(|hit| hit.ion().formula().to_string())
             .collect()
+    }
+
+    fn term(sign: AdductTermSign, count: u16, formula: &str) -> AdductTerm {
+        AdductTerm::new(sign, count, Formula::parse(formula).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn assignment_derives_neutral_formula_from_proton_adduct() {
+        let ion = Ion::new(Formula::parse("CH5O").unwrap(), Charge::Positive(1));
+        let adduct = Adduct::new(1, vec![term(AdductTermSign::Add, 1, "H")]).unwrap();
+        let assignment = Assignment::new(ion, Some(adduct)).unwrap();
+
+        assert_eq!(
+            assignment.neutral_formula().unwrap().unwrap().to_string(),
+            "CH4O"
+        );
+    }
+
+    #[test]
+    fn assignment_derives_neutral_formula_from_radical_ion() {
+        let formula = Formula::parse("CH4O").unwrap();
+        let ion = Ion::new(formula.clone(), Charge::Positive(1));
+        let adduct = Adduct::new(1, vec![]).unwrap();
+        let assignment = Assignment::new(ion, Some(adduct)).unwrap();
+
+        assert_eq!(assignment.neutral_formula().unwrap(), Some(formula));
+    }
+
+    #[test]
+    fn assignment_derives_neutral_formula_from_mixed_terms_and_multimer() {
+        let ion = Ion::new(Formula::parse("C4H18NNaO3").unwrap(), Charge::Positive(1));
+        let adduct = Adduct::new(
+            2,
+            vec![
+                term(AdductTermSign::Remove, 1, "H2O"),
+                term(AdductTermSign::Add, 1, "NH4"),
+                term(AdductTermSign::Add, 1, "Na"),
+            ],
+        )
+        .unwrap();
+        let assignment = Assignment::new(ion, Some(adduct)).unwrap();
+
+        assert_eq!(
+            assignment.neutral_formula().unwrap().unwrap().to_string(),
+            "C2H8O2"
+        );
+    }
+
+    #[test]
+    fn assignment_rejects_inconsistent_adduct_composition() {
+        let ion = Ion::new(Formula::parse("CH2").unwrap(), Charge::Positive(1));
+        let adduct = Adduct::new(1, vec![term(AdductTermSign::Add, 1, "H3")]).unwrap();
+
+        assert_eq!(
+            Assignment::new(ion, Some(adduct)),
+            Err(AdductError::NegativeNeutralAtomCount)
+        );
+    }
+
+    #[test]
+    fn assignment_rejects_multimer_counts_that_do_not_divide_evenly() {
+        let ion = Ion::new(Formula::parse("C3H5Na").unwrap(), Charge::Positive(1));
+        let adduct = Adduct::new(2, vec![term(AdductTermSign::Add, 1, "Na")]).unwrap();
+
+        assert_eq!(
+            Assignment::new(ion, Some(adduct)),
+            Err(AdductError::NeutralAtomCountNotDivisible)
+        );
+    }
+
+    #[test]
+    fn assignment_without_adduct_has_unknown_neutral_formula() {
+        let ion = Ion::new(Formula::parse("C2H5").unwrap(), Charge::Positive(1));
+        let assignment = Assignment::new(ion, None).unwrap();
+        assert_eq!(assignment.neutral_formula().unwrap(), None);
+    }
+
+    #[test]
+    fn mass_assignment_exposes_chemical_assignment_and_keeps_error_calculated() {
+        let ion = Ion::new(Formula::parse("CH5O").unwrap(), Charge::Positive(1));
+        let adduct = Adduct::new(1, vec![term(AdductTermSign::Add, 1, "H")]).unwrap();
+        let assignment = Assignment::new(ion, Some(adduct)).unwrap();
+        let calculated = assignment.ion().mass_to_charge();
+        let measured = calculated + 0.001;
+        let mass_assignment = MassAssignment::with_assignment(assignment, measured).unwrap();
+
+        assert_eq!(
+            mass_assignment
+                .assignment()
+                .neutral_formula()
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            "CH4O"
+        );
+        assert!((mass_assignment.error_da() - 0.001).abs() < 1e-12);
+        assert_eq!(
+            mass_assignment.error_ppm(),
+            mass_assignment.error_da() / calculated * 1e6
+        );
     }
 
     #[test]

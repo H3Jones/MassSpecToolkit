@@ -25,7 +25,7 @@ impl TryFrom<i32> for Charge {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Ion {
     formula: Formula,
     charge: Charge,
