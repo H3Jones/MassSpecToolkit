@@ -44,7 +44,10 @@
 
 use std::{collections::HashSet, fmt, ops::Range, str::FromStr};
 
-use crate::spectrum::{Peak, SpectrumError};
+use crate::{
+    assignment::{self, Assignment, MassAssignment, MassAssignmentError},
+    spectrum::{AnnotatedPeak, Peak, SpectrumError},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RtUnit {
@@ -193,6 +196,7 @@ pub struct RunSchema {
     pub layout: RunLayout,
     pub has_rt: bool,
     pub has_signal_to_noise: bool,
+    pub has_assignments: bool,
 }
 
 /// The reader assigns source identity; selections preserve this metadata.
@@ -293,12 +297,90 @@ enum Layout {
     Scans(ScanTable),
 }
 
+/// Candidate chemical assignments aligned to peak rows.
+///
+/// Peak `row` owns the candidates between `offsets[row]` and `offsets[row + 1]`,
+/// matching the scan offset layout. An empty range is an unassigned peak, and
+/// candidate order is preserved. Mass errors are not stored; they are derived
+/// from each peak's m/z through [`Run::annotated_peak`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeakAssignments {
+    offsets: Vec<usize>,
+    assignments: Vec<Assignment>,
+}
+
+impl Default for PeakAssignments {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PeakAssignments {
+    pub fn new() -> Self {
+        Self::with_capacity(0, 0)
+    }
+
+    pub fn with_capacity(peaks: usize, assignments: usize) -> Self {
+        let mut offsets = Vec::with_capacity(peaks + 1);
+        offsets.push(0);
+        Self {
+            offsets,
+            assignments: Vec::with_capacity(assignments),
+        }
+    }
+
+    /// Appends the candidates for the next peak row; pass none for an unassigned peak.
+    pub fn push_peak(&mut self, candidates: impl IntoIterator<Item = Assignment>) {
+        self.assignments.extend(candidates);
+        self.offsets.push(self.assignments.len());
+    }
+
+    /// Number of peak rows, including unassigned ones.
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn candidates(&self, row: usize) -> Option<&[Assignment]> {
+        let range = *self.offsets.get(row)?..*self.offsets.get(row + 1)?;
+        Some(&self.assignments[range])
+    }
+
+    pub fn assignment_count(&self) -> usize {
+        self.assignments.len()
+    }
+
+    pub fn assigned_peak_count(&self) -> usize {
+        self.offsets
+            .windows(2)
+            .filter(|range| range[0] < range[1])
+            .count()
+    }
+
+    fn pick(&self, rows: &[usize]) -> Self {
+        let mut picked = Self::with_capacity(rows.len(), 0);
+        for &row in rows {
+            picked.push_peak(
+                self.candidates(row)
+                    .expect("row is in bounds")
+                    .iter()
+                    .cloned(),
+            );
+        }
+        picked
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     source: SourceInfo,
     peaks: PeakColumns,
     layout: Layout,
     summary: RunSummary,
+    assignments: Option<PeakAssignments>,
 }
 
 impl Run {
@@ -426,7 +508,37 @@ impl Run {
             peaks,
             layout,
             summary,
+            assignments: None,
         }
+    }
+
+    /// Attaches candidate assignments to each peak row, replacing any existing ones.
+    ///
+    /// There must be one entry per peak; selections keep them aligned. Every
+    /// candidate must have a matchable ion: a nonzero-magnitude charge (or
+    /// [`crate::ion::Charge::Neutral`]) and a finite, positive calculated m/z.
+    pub fn with_assignments(mut self, assignments: PeakAssignments) -> Result<Self, RunError> {
+        if assignments.len() != self.peak_count() {
+            return Err(RunError::ColumnLengthMismatch {
+                column: "assignments",
+                expected: self.peak_count(),
+                actual: assignments.len(),
+            });
+        }
+        for row in 0..assignments.len() {
+            let candidates = assignments.candidates(row).expect("row is in bounds");
+            for (candidate, chemical) in candidates.iter().enumerate() {
+                assignment::calculated_mz(chemical.ion()).map_err(|source| {
+                    RunError::InvalidAssignment {
+                        row,
+                        candidate,
+                        source,
+                    }
+                })?;
+            }
+        }
+        self.assignments = Some(assignments);
+        Ok(self)
     }
 
     /// Selects rows or whole scans with `minimum <= RT <= maximum`, in seconds.
@@ -566,7 +678,12 @@ impl Run {
                 .map(|values| pick(values, rows)),
         };
         // Columns are already validated and in seconds; do not normalize again.
-        Self::assemble(self.source.clone(), peaks, layout)
+        let mut run = Self::assemble(self.source.clone(), peaks, layout);
+        run.assignments = self
+            .assignments
+            .as_ref()
+            .map(|assignments| assignments.pick(rows));
+        run
     }
 
     pub fn source(&self) -> &SourceInfo {
@@ -589,6 +706,7 @@ impl Run {
             layout: self.layout(),
             has_rt: self.selectable_rt().is_some(),
             has_signal_to_noise: self.peaks.signal_to_noise.is_some(),
+            has_assignments: self.assignments.is_some(),
         }
     }
 
@@ -679,6 +797,36 @@ impl Run {
     /// Row views over every peak, in storage order, without another stored copy.
     pub fn peaks(&self) -> impl ExactSizeIterator<Item = Peak> + '_ {
         (0..self.peak_count()).map(|row| self.peak(row).expect("row is in bounds"))
+    }
+
+    /// Candidate assignments aligned to peak rows; `None` when none were attached.
+    pub fn assignments(&self) -> Option<&PeakAssignments> {
+        self.assignments.as_ref()
+    }
+
+    /// Returns one peak with its candidates matched to the peak's m/z.
+    ///
+    /// Mass errors are derived, not stored. A run without assignments yields
+    /// empty candidate lists; use [`Run::schema`] to distinguish that case.
+    pub fn annotated_peak(&self, row: usize) -> Option<AnnotatedPeak> {
+        let peak = self.peak(row)?;
+        let candidates = self
+            .assignments
+            .as_ref()
+            .map_or(&[][..], |assignments| {
+                assignments.candidates(row).expect("row is in bounds")
+            })
+            .iter()
+            .map(|chemical| {
+                MassAssignment::with_assignment(chemical.clone(), peak.mz())
+                    .expect("assignments are validated when attached")
+            })
+            .collect();
+        Some(AnnotatedPeak::new(peak, candidates).expect("candidates use the peak m/z"))
+    }
+
+    pub fn annotated_peaks(&self) -> impl ExactSizeIterator<Item = AnnotatedPeak> + '_ {
+        (0..self.peak_count()).map(|row| self.annotated_peak(row).expect("row is in bounds"))
     }
 }
 
@@ -855,6 +1003,11 @@ pub enum RunError {
         scan: usize,
         source: RtUnitError,
     },
+    InvalidAssignment {
+        row: usize,
+        candidate: usize,
+        source: MassAssignmentError,
+    },
 }
 
 impl fmt::Display for RunError {
@@ -898,6 +1051,14 @@ impl fmt::Display for RunError {
             Self::DuplicateNativeId { scan } => write!(f, "scan {scan}: duplicate native ID"),
             Self::InvalidMsLevel { scan } => write!(f, "scan {scan}: MS level must be at least 1"),
             Self::InvalidScanRt { scan, source } => write!(f, "scan {scan}: invalid RT: {source}"),
+            Self::InvalidAssignment {
+                row,
+                candidate,
+                source,
+            } => write!(
+                f,
+                "row {row}: invalid assignment candidate {candidate}: {source}"
+            ),
         }
     }
 }
@@ -909,6 +1070,7 @@ impl std::error::Error for RunError {
             | Self::InvalidRt { source, .. }
             | Self::InvalidScanRt { source, .. } => Some(source),
             Self::InvalidPeak { source, .. } => Some(source),
+            Self::InvalidAssignment { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -917,6 +1079,10 @@ impl std::error::Error for RunError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        formula::Formula,
+        ion::{Charge, Ion},
+    };
 
     fn source(rt_unit: Option<RtUnitMetadata>) -> SourceInfo {
         SourceInfo {
@@ -1483,6 +1649,132 @@ mod tests {
         assert_eq!(empty.summary().rt_bounds, run.summary().rt_bounds);
         assert!(!empty.is_empty());
         assert_eq!(run.peak_count(), 5);
+    }
+
+    fn chemical(formula: &str) -> Assignment {
+        let ion = Ion::new(Formula::parse(formula).unwrap(), Charge::Positive(1));
+        Assignment::new(ion, None).unwrap()
+    }
+
+    fn assignments(candidates: &[&[&str]]) -> PeakAssignments {
+        let mut assignments = PeakAssignments::new();
+        for formulas in candidates {
+            assignments.push_peak(formulas.iter().map(|formula| chemical(formula)));
+        }
+        assignments
+    }
+
+    fn assigned_formulas(run: &Run) -> Vec<Vec<String>> {
+        let assignments = run.assignments().unwrap();
+        (0..assignments.len())
+            .map(|row| {
+                assignments
+                    .candidates(row)
+                    .unwrap()
+                    .iter()
+                    .map(|candidate| candidate.ion().formula().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flat_selections_keep_assignments_aligned_and_derive_errors() {
+        // m/z 100, 50, 100, 20, 75; RT 360, 300, 300, -, 0 seconds.
+        let run = selection_run()
+            .with_assignments(assignments(&[
+                &["C8H4"],
+                &[],
+                &["C8H4", "C7O"],
+                &[],
+                &["C6H3"],
+            ]))
+            .unwrap();
+        assert!(run.schema().has_assignments);
+        assert_eq!(run.assignments().unwrap().assignment_count(), 4);
+        assert_eq!(run.assignments().unwrap().assigned_peak_count(), 3);
+
+        let by_mz = run.get_mz_slice(75.0, 100.0).unwrap();
+        assert_eq!(by_mz.peak_ids(), Some([8, 5, 7].as_slice()));
+        assert_eq!(
+            assigned_formulas(&by_mz),
+            [vec!["C8H4"], vec!["C8H4", "C7O"], vec!["C6H3"]]
+        );
+        let by_rt = run.get_rt_slice(300.0, 300.0).unwrap();
+        assert_eq!(assigned_formulas(&by_rt), [vec![], vec!["C8H4", "C7O"]]);
+        let empty = run.get_mz_slice(500.0, 600.0).unwrap();
+        assert_eq!(empty.schema(), run.schema());
+        assert!(empty.assignments().unwrap().is_empty());
+
+        let annotated = by_mz.annotated_peak(1).unwrap();
+        assert_eq!(annotated.peak(), &by_mz.peak(1).unwrap());
+        assert_eq!(annotated.assignments().len(), 2);
+        let first = &annotated.assignments()[0];
+        assert_eq!(first.observed_mz(), 100.0);
+        assert_eq!(first.error_da(), 100.0 - first.ion().mass_to_charge());
+        assert!(by_mz.annotated_peak(3).is_none());
+
+        let unassigned = selection_run();
+        assert!(!unassigned.schema().has_assignments);
+        assert!(unassigned.assignments().is_none());
+        assert!(
+            unassigned
+                .annotated_peaks()
+                .all(|peak| peak.assignments().is_empty())
+        );
+    }
+
+    #[test]
+    fn scan_selections_keep_assignments_aligned() {
+        // Scans own rows [0, 1], [2], [], [3, 4]; MS levels 1, 2, 1, 2.
+        let run = scan_run()
+            .with_assignments(assignments(&[
+                &["CH4"],
+                &["C2H6"],
+                &["C3H8"],
+                &["C4H10"],
+                &["C5H12"],
+            ]))
+            .unwrap();
+        let ms2 = run.get_ms_level(2).unwrap();
+        assert_eq!(
+            assigned_formulas(&ms2),
+            [vec!["C3H8"], vec!["C4H10"], vec!["C5H12"]]
+        );
+        let peaks = ms2.get_mz_slice(150.0, 300.0).unwrap();
+        assert_eq!(assigned_formulas(&peaks), [vec!["C3H8"], vec!["C4H10"]]);
+        assert_eq!(
+            peaks.annotated_peak(1).unwrap().assignments()[0].observed_mz(),
+            300.0
+        );
+    }
+
+    #[test]
+    fn rejects_misaligned_or_unmatchable_assignments() {
+        assert_eq!(
+            selection_run().with_assignments(assignments(&[&[]])),
+            Err(RunError::ColumnLengthMismatch {
+                column: "assignments",
+                expected: 5,
+                actual: 1,
+            })
+        );
+
+        let zero_charge = Ion::new(Formula::parse("CH4").unwrap(), Charge::Positive(0));
+        let mut invalid = assignments(&[&[], &[]]);
+        invalid.push_peak([chemical("CH4"), Assignment::new(zero_charge, None).unwrap()]);
+        invalid.push_peak([]);
+        invalid.push_peak([]);
+        let error = selection_run().with_assignments(invalid).unwrap_err();
+        assert_eq!(
+            error,
+            RunError::InvalidAssignment {
+                row: 2,
+                candidate: 1,
+                source: MassAssignmentError::InvalidCharge,
+            }
+        );
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[test]

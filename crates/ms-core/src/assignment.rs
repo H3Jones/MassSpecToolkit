@@ -354,16 +354,7 @@ impl MassAssignment {
         if !observed_mz.is_finite() || observed_mz <= 0.0 {
             return Err(MassAssignmentError::InvalidObservedMz);
         }
-        if matches!(
-            assignment.ion().charge(),
-            Charge::Positive(0) | Charge::Negative(0)
-        ) {
-            return Err(MassAssignmentError::InvalidCharge);
-        }
-        let calculated_mz = assignment.ion().mass_to_charge();
-        if !calculated_mz.is_finite() || calculated_mz <= 0.0 {
-            return Err(MassAssignmentError::InvalidCalculatedMz);
-        }
+        let calculated_mz = calculated_mz(assignment.ion())?;
         Ok(Self {
             assignment,
             observed_mz,
@@ -400,6 +391,18 @@ impl MassAssignment {
     pub fn error_ppm(&self) -> f64 {
         (self.error_da() / self.calculated_mz) * 1e6
     }
+}
+
+/// Returns the ion's m/z when it can be matched to a measurement.
+pub(crate) fn calculated_mz(ion: &Ion) -> Result<f64, MassAssignmentError> {
+    if matches!(ion.charge(), Charge::Positive(0) | Charge::Negative(0)) {
+        return Err(MassAssignmentError::InvalidCharge);
+    }
+    let calculated_mz = ion.mass_to_charge();
+    if !calculated_mz.is_finite() || calculated_mz <= 0.0 {
+        return Err(MassAssignmentError::InvalidCalculatedMz);
+    }
+    Ok(calculated_mz)
 }
 
 #[derive(Clone, Debug, PartialEq)]
