@@ -15,7 +15,7 @@
 //! let ranges = ["C6", "H12", "O6"]
 //!     .map(|range| ElementRange::parse(range).unwrap());
 //! let assignments = assign_mass(
-//!     peak.mz(), Charge::Positive(1), &ranges, MassTolerance::Ppm(5.0),
+//!     peak.mz(), Charge::positive(1).unwrap(), &ranges, MassTolerance::Ppm(5.0),
 //! )?;
 //! let annotated = AnnotatedPeak::new(peak, assignments)?;
 //!
@@ -179,7 +179,10 @@ mod tests {
 
     fn assignment(formula: &str, observed_mz: f64) -> MassAssignment {
         MassAssignment::new(
-            Ion::new(Formula::parse(formula).unwrap(), Charge::Positive(1)),
+            Ion::new(
+                Formula::parse(formula).unwrap(),
+                Charge::positive(1).unwrap(),
+            ),
             observed_mz,
         )
         .unwrap()
@@ -295,12 +298,12 @@ mod tests {
 
     #[test]
     fn accepts_assignments_from_the_existing_mass_search() {
-        let ion = Ion::new(Formula::parse("H2O").unwrap(), Charge::Positive(1));
+        let ion = Ion::new(Formula::parse("H2O").unwrap(), Charge::positive(1).unwrap());
         let peak = Peak::new(ion.mass_to_charge(), 100.0, None).unwrap();
         let ranges = ["H2", "O1"].map(|range| ElementRange::parse(range).unwrap());
         let assignments = assign_mass(
             peak.mz(),
-            Charge::Positive(1),
+            Charge::positive(1).unwrap(),
             &ranges,
             MassTolerance::Da(0.0),
         )

@@ -45,7 +45,7 @@
 use std::{collections::HashSet, fmt, ops::Range, str::FromStr};
 
 use crate::{
-    assignment::{self, Assignment, MassAssignment, MassAssignmentError},
+    assignment::{Assignment, MassAssignment},
     spectrum::{AnnotatedPeak, Peak, SpectrumError},
 };
 
@@ -514,9 +514,7 @@ impl Run {
 
     /// Attaches candidate assignments to each peak row, replacing any existing ones.
     ///
-    /// There must be one entry per peak; selections keep them aligned. Every
-    /// candidate must have a matchable ion: a nonzero-magnitude charge (or
-    /// [`crate::ion::Charge::Neutral`]) and a finite, positive calculated m/z.
+    /// There must be one entry per peak; selections keep them aligned.
     pub fn with_assignments(mut self, assignments: PeakAssignments) -> Result<Self, RunError> {
         if assignments.len() != self.peak_count() {
             return Err(RunError::ColumnLengthMismatch {
@@ -524,18 +522,6 @@ impl Run {
                 expected: self.peak_count(),
                 actual: assignments.len(),
             });
-        }
-        for row in 0..assignments.len() {
-            let candidates = assignments.candidates(row).expect("row is in bounds");
-            for (candidate, chemical) in candidates.iter().enumerate() {
-                assignment::calculated_mz(chemical.ion()).map_err(|source| {
-                    RunError::InvalidAssignment {
-                        row,
-                        candidate,
-                        source,
-                    }
-                })?;
-            }
         }
         self.assignments = Some(assignments);
         Ok(self)
@@ -1003,11 +989,6 @@ pub enum RunError {
         scan: usize,
         source: RtUnitError,
     },
-    InvalidAssignment {
-        row: usize,
-        candidate: usize,
-        source: MassAssignmentError,
-    },
 }
 
 impl fmt::Display for RunError {
@@ -1051,14 +1032,6 @@ impl fmt::Display for RunError {
             Self::DuplicateNativeId { scan } => write!(f, "scan {scan}: duplicate native ID"),
             Self::InvalidMsLevel { scan } => write!(f, "scan {scan}: MS level must be at least 1"),
             Self::InvalidScanRt { scan, source } => write!(f, "scan {scan}: invalid RT: {source}"),
-            Self::InvalidAssignment {
-                row,
-                candidate,
-                source,
-            } => write!(
-                f,
-                "row {row}: invalid assignment candidate {candidate}: {source}"
-            ),
         }
     }
 }
@@ -1070,7 +1043,6 @@ impl std::error::Error for RunError {
             | Self::InvalidRt { source, .. }
             | Self::InvalidScanRt { source, .. } => Some(source),
             Self::InvalidPeak { source, .. } => Some(source),
-            Self::InvalidAssignment { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -1652,7 +1624,10 @@ mod tests {
     }
 
     fn chemical(formula: &str) -> Assignment {
-        let ion = Ion::new(Formula::parse(formula).unwrap(), Charge::Positive(1));
+        let ion = Ion::new(
+            Formula::parse(formula).unwrap(),
+            Charge::positive(1).unwrap(),
+        );
         Assignment::new(ion, None).unwrap()
     }
 
@@ -1750,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_misaligned_or_unmatchable_assignments() {
+    fn rejects_misaligned_assignments() {
         assert_eq!(
             selection_run().with_assignments(assignments(&[&[]])),
             Err(RunError::ColumnLengthMismatch {
@@ -1759,22 +1734,6 @@ mod tests {
                 actual: 1,
             })
         );
-
-        let zero_charge = Ion::new(Formula::parse("CH4").unwrap(), Charge::Positive(0));
-        let mut invalid = assignments(&[&[], &[]]);
-        invalid.push_peak([chemical("CH4"), Assignment::new(zero_charge, None).unwrap()]);
-        invalid.push_peak([]);
-        invalid.push_peak([]);
-        let error = selection_run().with_assignments(invalid).unwrap_err();
-        assert_eq!(
-            error,
-            RunError::InvalidAssignment {
-                row: 2,
-                candidate: 1,
-                source: MassAssignmentError::InvalidCharge,
-            }
-        );
-        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[test]

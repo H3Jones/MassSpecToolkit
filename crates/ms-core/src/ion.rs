@@ -1,27 +1,54 @@
 /// Module for handling ions in mass spectrometry
 ///
+use std::num::NonZeroU8;
+
 use crate::formula::Formula;
 
+/// Ion charge. A zero magnitude is represented only by [`Charge::Neutral`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Charge {
-    Positive(u8),
-    Negative(u8),
+    Positive(NonZeroU8),
+    Negative(NonZeroU8),
     Neutral,
+}
+
+impl Charge {
+    /// Returns a positive charge, or `None` for a zero magnitude.
+    pub const fn positive(magnitude: u8) -> Option<Self> {
+        match NonZeroU8::new(magnitude) {
+            Some(magnitude) => Some(Self::Positive(magnitude)),
+            None => None,
+        }
+    }
+
+    /// Returns a negative charge, or `None` for a zero magnitude.
+    pub const fn negative(magnitude: u8) -> Option<Self> {
+        match NonZeroU8::new(magnitude) {
+            Some(magnitude) => Some(Self::Negative(magnitude)),
+            None => None,
+        }
+    }
+
+    /// Returns the unsigned charge magnitude; zero for [`Charge::Neutral`].
+    pub const fn magnitude(&self) -> u8 {
+        match self {
+            Self::Positive(magnitude) | Self::Negative(magnitude) => magnitude.get(),
+            Self::Neutral => 0,
+        }
+    }
 }
 
 impl TryFrom<i32> for Charge {
     type Error = &'static str;
 
     fn try_from(charge: i32) -> Result<Self, Self::Error> {
-        match charge {
-            0 => Ok(Self::Neutral),
-            charge if charge > 0 => u8::try_from(charge)
-                .map(Self::Positive)
-                .map_err(|_| "charge magnitude cannot exceed 255"),
-            charge => u8::try_from(charge.unsigned_abs())
-                .map(Self::Negative)
-                .map_err(|_| "charge magnitude cannot exceed 255"),
-        }
+        let magnitude = u8::try_from(charge.unsigned_abs())
+            .map_err(|_| "charge magnitude cannot exceed 255")?;
+        Ok(match NonZeroU8::new(magnitude) {
+            None => Self::Neutral,
+            Some(magnitude) if charge > 0 => Self::Positive(magnitude),
+            Some(magnitude) => Self::Negative(magnitude),
+        })
     }
 }
 
@@ -46,19 +73,16 @@ impl Ion {
 
     pub fn mass(&self) -> f64 {
         let base_mass = self.formula.mass();
-        match &self.charge {
-            Charge::Positive(z) => base_mass - (*z as f64 * crate::ELECTRON_MASS),
-            Charge::Negative(z) => base_mass + (*z as f64 * crate::ELECTRON_MASS),
+        let electrons = f64::from(self.charge.magnitude()) * crate::ELECTRON_MASS;
+        match self.charge {
+            Charge::Positive(_) => base_mass - electrons,
+            Charge::Negative(_) => base_mass + electrons,
             Charge::Neutral => base_mass,
         }
     }
 
     pub fn mass_to_charge(&self) -> f64 {
-        match &self.charge {
-            Charge::Positive(z) => self.mass() / (*z as f64),
-            Charge::Negative(z) => self.mass() / (*z as f64),
-            Charge::Neutral => self.mass(),
-        }
+        self.mass() / f64::from(self.charge.magnitude().max(1))
     }
 }
 
@@ -69,9 +93,11 @@ mod tests {
 
     #[test]
     fn converts_signed_values_to_charge_types() {
-        assert!(matches!(Charge::try_from(2), Ok(Charge::Positive(2))));
-        assert!(matches!(Charge::try_from(-2), Ok(Charge::Negative(2))));
-        assert!(matches!(Charge::try_from(0), Ok(Charge::Neutral)));
+        assert_eq!(Charge::try_from(2), Ok(Charge::positive(2).unwrap()));
+        assert_eq!(Charge::try_from(-2), Ok(Charge::negative(2).unwrap()));
+        assert_eq!(Charge::try_from(0), Ok(Charge::Neutral));
+        assert_eq!(Charge::positive(0), None);
+        assert_eq!(Charge::negative(0), None);
     }
 
     #[test]
@@ -84,14 +110,14 @@ mod tests {
     #[test]
     fn test_ion_mass() {
         let formula = Formula::parse("H2O").unwrap();
-        let ion = Ion::new(formula, Charge::Positive(1));
+        let ion = Ion::new(formula, Charge::positive(1).unwrap());
         assert_eq!(ion.mass(), H2O_MASS - crate::ELECTRON_MASS);
     }
 
     #[test]
     fn test_mass_to_charge() {
         let formula = Formula::parse("H2O").unwrap();
-        let ion = Ion::new(formula, Charge::Positive(1));
+        let ion = Ion::new(formula, Charge::positive(1).unwrap());
         assert_eq!(
             ion.mass_to_charge(),
             (H2O_MASS - crate::ELECTRON_MASS) / 1.0

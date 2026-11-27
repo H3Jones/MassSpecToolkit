@@ -323,7 +323,7 @@ impl MassTolerance {
 ///     ion::{Charge, Ion},
 /// };
 ///
-/// let ion = Ion::new(Formula::parse("C6H12O6")?, Charge::Positive(1));
+/// let ion = Ion::new(Formula::parse("C6H12O6")?, Charge::positive(1).unwrap());
 /// let asn = MassAssignment::new(ion, 180.06284)?;
 /// assert_eq!(asn.observed_mz(), 180.06284);
 /// assert!(asn.error_ppm().abs() < 5.0);
@@ -395,9 +395,6 @@ impl MassAssignment {
 
 /// Returns the ion's m/z when it can be matched to a measurement.
 pub(crate) fn calculated_mz(ion: &Ion) -> Result<f64, MassAssignmentError> {
-    if matches!(ion.charge(), Charge::Positive(0) | Charge::Negative(0)) {
-        return Err(MassAssignmentError::InvalidCharge);
-    }
     let calculated_mz = ion.mass_to_charge();
     if !calculated_mz.is_finite() || calculated_mz <= 0.0 {
         return Err(MassAssignmentError::InvalidCalculatedMz);
@@ -410,7 +407,6 @@ pub enum MassAssignmentError {
     InvalidObservedMz,
     InvalidCalculatedMz,
     InvalidTolerance,
-    InvalidCharge,
     EmptyElementRanges,
     DuplicateElement(&'static str),
     MassWindowOverflow,
@@ -426,9 +422,6 @@ impl std::fmt::Display for MassAssignmentError {
                 write!(f, "calculated m/z must be finite and greater than zero")
             }
             Self::InvalidTolerance => write!(f, "mass tolerance must be finite and nonnegative"),
-            Self::InvalidCharge => {
-                write!(f, "use Charge::Neutral instead of a zero-magnitude charge")
-            }
             Self::EmptyElementRanges => write!(f, "at least one element range is required"),
             Self::DuplicateElement(symbol) => {
                 write!(f, "element/isotope {symbol} has more than one range")
@@ -482,11 +475,8 @@ pub fn assign_mass(
     }
     let (lower_mz, upper_mz) = tolerance.mz_bounds(observed_mz)?;
     let (factor, electron_correction) = match charge {
-        Charge::Positive(0) | Charge::Negative(0) => {
-            return Err(MassAssignmentError::InvalidCharge);
-        }
-        Charge::Positive(z) => (f64::from(z), f64::from(z) * ELECTRON_MASS),
-        Charge::Negative(z) => (f64::from(z), -f64::from(z) * ELECTRON_MASS),
+        Charge::Positive(z) => (f64::from(z.get()), f64::from(z.get()) * ELECTRON_MASS),
+        Charge::Negative(z) => (f64::from(z.get()), -f64::from(z.get()) * ELECTRON_MASS),
         Charge::Neutral => (1.0, 0.0),
     };
     if ranges.is_empty() {
@@ -671,7 +661,10 @@ mod tests {
 
     #[test]
     fn assignment_derives_neutral_formula_from_proton_adduct() {
-        let ion = Ion::new(Formula::parse("CH5O").unwrap(), Charge::Positive(1));
+        let ion = Ion::new(
+            Formula::parse("CH5O").unwrap(),
+            Charge::positive(1).unwrap(),
+        );
         let adduct = Adduct::new(1, vec![term(AdductTermSign::Add, 1, "H")]).unwrap();
         let assignment = Assignment::new(ion, Some(adduct)).unwrap();
 
@@ -684,7 +677,7 @@ mod tests {
     #[test]
     fn assignment_derives_neutral_formula_from_radical_ion() {
         let formula = Formula::parse("CH4O").unwrap();
-        let ion = Ion::new(formula.clone(), Charge::Positive(1));
+        let ion = Ion::new(formula.clone(), Charge::positive(1).unwrap());
         let adduct = Adduct::new(1, vec![]).unwrap();
         let assignment = Assignment::new(ion, Some(adduct)).unwrap();
 
@@ -693,7 +686,10 @@ mod tests {
 
     #[test]
     fn assignment_derives_neutral_formula_from_mixed_terms_and_multimer() {
-        let ion = Ion::new(Formula::parse("C4H18NNaO3").unwrap(), Charge::Positive(1));
+        let ion = Ion::new(
+            Formula::parse("C4H18NNaO3").unwrap(),
+            Charge::positive(1).unwrap(),
+        );
         let adduct = Adduct::new(
             2,
             vec![
@@ -713,7 +709,7 @@ mod tests {
 
     #[test]
     fn assignment_rejects_inconsistent_adduct_composition() {
-        let ion = Ion::new(Formula::parse("CH2").unwrap(), Charge::Positive(1));
+        let ion = Ion::new(Formula::parse("CH2").unwrap(), Charge::positive(1).unwrap());
         let adduct = Adduct::new(1, vec![term(AdductTermSign::Add, 1, "H3")]).unwrap();
 
         assert_eq!(
@@ -724,7 +720,10 @@ mod tests {
 
     #[test]
     fn assignment_rejects_multimer_counts_that_do_not_divide_evenly() {
-        let ion = Ion::new(Formula::parse("C3H5Na").unwrap(), Charge::Positive(1));
+        let ion = Ion::new(
+            Formula::parse("C3H5Na").unwrap(),
+            Charge::positive(1).unwrap(),
+        );
         let adduct = Adduct::new(2, vec![term(AdductTermSign::Add, 1, "Na")]).unwrap();
 
         assert_eq!(
@@ -735,14 +734,20 @@ mod tests {
 
     #[test]
     fn assignment_without_adduct_has_unknown_neutral_formula() {
-        let ion = Ion::new(Formula::parse("C2H5").unwrap(), Charge::Positive(1));
+        let ion = Ion::new(
+            Formula::parse("C2H5").unwrap(),
+            Charge::positive(1).unwrap(),
+        );
         let assignment = Assignment::new(ion, None).unwrap();
         assert_eq!(assignment.neutral_formula().unwrap(), None);
     }
 
     #[test]
     fn mass_assignment_exposes_chemical_assignment_and_keeps_error_calculated() {
-        let ion = Ion::new(Formula::parse("CH5O").unwrap(), Charge::Positive(1));
+        let ion = Ion::new(
+            Formula::parse("CH5O").unwrap(),
+            Charge::positive(1).unwrap(),
+        );
         let adduct = Adduct::new(1, vec![term(AdductTermSign::Add, 1, "H")]).unwrap();
         let assignment = Assignment::new(ion, Some(adduct)).unwrap();
         let calculated = assignment.ion().mass_to_charge();
@@ -770,12 +775,12 @@ mod tests {
         let formula = Formula::parse("C2^13CH").unwrap();
         for charge in [
             Charge::Neutral,
-            Charge::Positive(1),
-            Charge::Negative(1),
-            Charge::Positive(2),
-            Charge::Negative(3),
-            Charge::Positive(255),
-            Charge::Negative(255),
+            Charge::positive(1).unwrap(),
+            Charge::negative(1).unwrap(),
+            Charge::positive(2).unwrap(),
+            Charge::negative(3).unwrap(),
+            Charge::positive(255).unwrap(),
+            Charge::negative(255).unwrap(),
         ] {
             let ion = Ion::new(formula.clone(), charge);
             let calculated = ion.mass_to_charge();
@@ -805,18 +810,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_assignment_observations_and_zero_magnitude_charges() {
+    fn rejects_invalid_assignment_observations() {
         let formula = Formula::parse("H2O").unwrap();
         for observed in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(matches!(
                 MassAssignment::new(Ion::new(formula.clone(), Charge::Neutral), observed),
                 Err(MassAssignmentError::InvalidObservedMz)
-            ));
-        }
-        for charge in [Charge::Positive(0), Charge::Negative(0)] {
-            assert!(matches!(
-                MassAssignment::new(Ion::new(formula.clone(), charge), H2O_MASS),
-                Err(MassAssignmentError::InvalidCharge)
             ));
         }
     }
@@ -825,7 +824,11 @@ mod tests {
     fn assigns_only_explicitly_requested_isotopes_with_independent_bounds() {
         let bounds = ranges(&["C2", "^13C0-1", "H1"]);
         let formula = Formula::parse("C2^13CH").unwrap();
-        for charge in [Charge::Neutral, Charge::Positive(2), Charge::Negative(1)] {
+        for charge in [
+            Charge::Neutral,
+            Charge::positive(2).unwrap(),
+            Charge::negative(1).unwrap(),
+        ] {
             let observed = Ion::new(formula.clone(), charge).mass_to_charge();
             let matches = assign_mass(observed, charge, &bounds, MassTolerance::Da(0.0)).unwrap();
             assert_eq!(formulas(&matches), ["C2^13CH"]);
@@ -873,7 +876,11 @@ mod tests {
                 }
             }
         }
-        for charge in [Charge::Neutral, Charge::Positive(2), Charge::Negative(1)] {
+        for charge in [
+            Charge::Neutral,
+            Charge::positive(2).unwrap(),
+            Charge::negative(1).unwrap(),
+        ] {
             for target in ["^13C", "C^13CH2", "C2^13C2H4"] {
                 let observed = Ion::new(Formula::parse(target).unwrap(), charge).mass_to_charge();
                 for tolerance in [
@@ -928,7 +935,7 @@ mod tests {
     fn enforces_fixed_counts_in_assignment() {
         let bounds = ranges(&["C1-3", "H0-8", "O1", "Na1", "Cl0"]);
         let expected_formula = Formula::parse("C2H4NaO").unwrap();
-        for charge in [Charge::Neutral, Charge::Positive(1)] {
+        for charge in [Charge::Neutral, Charge::positive(1).unwrap()] {
             let expected = Ion::new(expected_formula.clone(), charge);
             let matches = assign_mass(
                 expected.mass_to_charge(),
@@ -998,11 +1005,11 @@ mod tests {
     fn uses_ion_charge_without_adding_adducts() {
         for charge in [
             Charge::Neutral,
-            Charge::Positive(1),
-            Charge::Negative(1),
-            Charge::Positive(2),
-            Charge::Negative(3),
-            Charge::Positive(255),
+            Charge::positive(1).unwrap(),
+            Charge::negative(1).unwrap(),
+            Charge::positive(2).unwrap(),
+            Charge::negative(3).unwrap(),
+            Charge::positive(255).unwrap(),
         ] {
             let expected = Ion::new(Formula::parse("C2H7O").unwrap(), charge);
             let matches = assign_mass(
@@ -1056,7 +1063,11 @@ mod tests {
     #[test]
     fn ppm_search_uses_theoretical_not_observed_mz_as_the_reference() {
         let bounds = ranges(&["C1"]);
-        for charge in [Charge::Neutral, Charge::Positive(2), Charge::Negative(2)] {
+        for charge in [
+            Charge::Neutral,
+            Charge::positive(2).unwrap(),
+            Charge::negative(2).unwrap(),
+        ] {
             let calculated = Ion::new(Formula::parse("C").unwrap(), charge).mass_to_charge();
             for (factor, expected_count) in [(0.905, 1), (1.105, 0)] {
                 let observed = calculated * factor;
@@ -1070,7 +1081,11 @@ mod tests {
     #[test]
     fn includes_exact_ppm_boundaries_but_not_the_next_smaller_tolerance() {
         let bounds = ranges(&["H2", "O1"]);
-        for charge in [Charge::Neutral, Charge::Positive(2), Charge::Negative(2)] {
+        for charge in [
+            Charge::Neutral,
+            Charge::positive(2).unwrap(),
+            Charge::negative(2).unwrap(),
+        ] {
             let calculated = Ion::new(Formula::parse("H2O").unwrap(), charge).mass_to_charge();
             for offset in [-0.001, 0.001] {
                 let observed = calculated + offset;
@@ -1098,7 +1113,11 @@ mod tests {
     #[test]
     fn zero_ppm_requires_an_exact_match() {
         let bounds = ranges(&["C2", "^13C1", "H1"]);
-        for charge in [Charge::Neutral, Charge::Positive(2), Charge::Negative(3)] {
+        for charge in [
+            Charge::Neutral,
+            Charge::positive(2).unwrap(),
+            Charge::negative(3).unwrap(),
+        ] {
             let calculated = Ion::new(Formula::parse("C2^13CH").unwrap(), charge).mass_to_charge();
             let exact = assign_mass(calculated, charge, &bounds, MassTolerance::Ppm(0.0)).unwrap();
             assert_eq!(formulas(&exact), ["C2^13CH"]);
@@ -1131,7 +1150,11 @@ mod tests {
     #[test]
     fn includes_exact_tolerance_boundaries_but_not_the_next_smaller_tolerance() {
         let bounds = ranges(&["H2-2", "O1-1"]);
-        for charge in [Charge::Neutral, Charge::Positive(2), Charge::Negative(2)] {
+        for charge in [
+            Charge::Neutral,
+            Charge::positive(2).unwrap(),
+            Charge::negative(2).unwrap(),
+        ] {
             let calculated = Ion::new(Formula::parse("H2O").unwrap(), charge).mass_to_charge();
             for offset in [-0.001, 0.001] {
                 let observed = calculated + offset;
@@ -1159,7 +1182,7 @@ mod tests {
     #[test]
     fn scales_ppm_tolerance_by_the_calculated_mz() {
         let bounds = ranges(&["C2-2", "H6-6", "O1-1"]);
-        let charge = Charge::Positive(2);
+        let charge = Charge::positive(2).unwrap();
         let calculated = Ion::new(Formula::parse("C2H6O").unwrap(), charge).mass_to_charge();
         let observed = calculated + 0.0001;
         let absolute = calculated * (5.0 / 1e6);
@@ -1275,12 +1298,6 @@ mod tests {
                 ));
             }
         }
-        for charge in [Charge::Positive(0), Charge::Negative(0)] {
-            assert!(matches!(
-                assign_mass(100.0, charge, &bounds, MassTolerance::Da(1.0)),
-                Err(MassAssignmentError::InvalidCharge)
-            ));
-        }
         assert!(matches!(
             assign_mass(100.0, Charge::Neutral, &[], MassTolerance::Da(1.0)),
             Err(MassAssignmentError::EmptyElementRanges)
@@ -1295,7 +1312,11 @@ mod tests {
             Err(MassAssignmentError::DuplicateElement("C"))
         ));
         for (observed, charge, tolerance) in [
-            (f64::MAX, Charge::Positive(2), MassTolerance::Da(0.0)),
+            (
+                f64::MAX,
+                Charge::positive(2).unwrap(),
+                MassTolerance::Da(0.0),
+            ),
             (f64::MAX, Charge::Neutral, MassTolerance::Da(f64::MAX)),
             (f64::MAX, Charge::Neutral, MassTolerance::Ppm(500_000.0)),
         ] {
@@ -1328,7 +1349,11 @@ mod tests {
                 }
             }
         }
-        for charge in [Charge::Neutral, Charge::Positive(1), Charge::Negative(2)] {
+        for charge in [
+            Charge::Neutral,
+            Charge::positive(1).unwrap(),
+            Charge::negative(2).unwrap(),
+        ] {
             for observed in [
                 1.00782503223,
                 H2O_MASS,
