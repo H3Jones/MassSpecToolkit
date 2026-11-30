@@ -89,7 +89,9 @@ for peak in distribution.peaks:
 
 - `parse_formula(input)` returns a `FormulaResult` with the core's `formula` string,
   monoisotopic `mass`, `dbe`, and `atom_counts`. Explicit isotopes use the core
-  syntax, e.g. `^13CH4`. Element order is preserved, not converted to Hill order.
+  syntax, e.g. `^13CH4`, or a bare mass number as the first token of the
+  formula or a group, or after whitespace, e.g. `C24 13C1 H38`. Element order
+  is preserved, not converted to Hill order.
 - Each `AtomCount` has `symbol`, `mass_number`, `isotope_was_specified`,
   `atom_ram`, `count`, and `total_mass`.
 - `evaluate_ion(input, charge=0)` returns an `IonResult` with the formula
