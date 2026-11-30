@@ -136,6 +136,7 @@ fn error_kind(error: &ComposerReadError) -> String {
                 .to_string()
         }
         ComposerReadError::Row { source, .. } => match source {
+            ComposerRowError::ConflictingPeakData { .. } => "conflicting peak data".to_string(),
             ComposerRowError::ColumnCount { .. } => "column count".to_string(),
             ComposerRowError::InvalidNumber { column, .. } => format!("invalid {column}"),
             ComposerRowError::Formula(_) => "invalid formula".to_string(),

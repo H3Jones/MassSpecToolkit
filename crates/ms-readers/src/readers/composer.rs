@@ -17,7 +17,10 @@
 //! Either way every row is checked against the polarity, and a row that only
 //! fits the other polarity is reported as [`ComposerRowError::PolarityMismatch`].
 
-use std::io::{BufRead, BufReader, Read};
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, Read},
+};
 
 use ms_core::{
     assignment::{Adduct, AdductError, AdductTerm, AdductTermSign, Assignment},
@@ -308,10 +311,12 @@ fn build_assignment(
     Ok(Assignment::from_neutral(neutral_formula, adduct, charge)?)
 }
 
-/// Reads a Composer export into a flat [`Run`] with one assignment per peak.
+/// Reads a Composer export into a flat [`Run`] with candidate assignments per peak.
 ///
-/// Source `Peak #` values become peak IDs. The polarity used (known or
-/// inferred) is carried by each assignment's ion charge.
+/// Rows sharing a source `Peak #` become candidates for one peak and must agree
+/// exactly on measured m/z and intensity. Peaks follow first-occurrence order;
+/// candidates retain file order. The polarity used (known or inferred) is
+/// carried by each assignment's ion charge.
 pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, ComposerReadError> {
     let mut lines = BufReader::new(input).lines();
     let header = lines.next().ok_or(ComposerReadError::MissingHeader)??;
@@ -327,12 +332,32 @@ pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, Com
 
     let mut peak_id = Vec::new();
     let mut peaks = PeakColumns::default();
-    let mut assignments = PeakAssignments::new();
-    let mut push = |row: ComposerRow| {
-        peak_id.push(row.peak_id);
-        peaks.mz.push(row.mz);
-        peaks.intensity.push(row.intensity);
-        assignments.push_peak([row.assignment]);
+    let mut peak_rows: HashMap<u64, usize> = HashMap::new();
+    let mut candidates: Vec<Vec<Assignment>> = Vec::new();
+    let mut push = |row: ComposerRow| -> Result<(), ComposerRowError> {
+        if let Some(&index) = peak_rows.get(&row.peak_id) {
+            for (column, expected, found) in [
+                ("Peak m/z", peaks.mz[index], row.mz),
+                ("Intensity", peaks.intensity[index], row.intensity),
+            ] {
+                if expected != found {
+                    return Err(ComposerRowError::ConflictingPeakData {
+                        peak_id: row.peak_id,
+                        column,
+                        expected,
+                        found,
+                    });
+                }
+            }
+            candidates[index].push(row.assignment);
+        } else {
+            peak_rows.insert(row.peak_id, peak_id.len());
+            peak_id.push(row.peak_id);
+            peaks.mz.push(row.mz);
+            peaks.intensity.push(row.intensity);
+            candidates.push(vec![row.assignment]);
+        }
+        Ok(())
     };
     let row_error = |line: usize| move |source| ComposerReadError::Row { line, source };
 
@@ -345,7 +370,8 @@ pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, Com
         let raw = RawComposerRow::split(&line, &columns).map_err(row_error(line_number))?;
 
         if let Some(polarity) = polarity {
-            push(row_with_polarity(&raw, polarity, tolerance).map_err(row_error(line_number))?);
+            push(row_with_polarity(&raw, polarity, tolerance).map_err(row_error(line_number))?)
+                .map_err(row_error(line_number))?;
             continue;
         }
         match infer_row_polarity(&raw, tolerance).map_err(row_error(line_number))? {
@@ -357,15 +383,21 @@ pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, Com
                     push(
                         row_with_polarity(&pending_raw, inferred, tolerance)
                             .map_err(row_error(pending_line))?,
-                    );
+                    )
+                    .map_err(row_error(pending_line))?;
                 }
-                push(row);
+                push(row).map_err(row_error(line_number))?;
             }
             None => pending.push((line_number, line)),
         }
     }
     if !pending.is_empty() {
         return Err(ComposerReadError::AmbiguousPolarity);
+    }
+
+    let mut assignments = PeakAssignments::new();
+    for peak_candidates in candidates {
+        assignments.push_peak(peak_candidates);
     }
 
     let source = SourceInfo {
@@ -445,6 +477,15 @@ pub enum ComposerReadError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ComposerRowError {
+    #[error(
+        "source peak ID {peak_id} has conflicting {column}: expected {expected}, found {found}"
+    )]
+    ConflictingPeakData {
+        peak_id: u64,
+        column: &'static str,
+        expected: f64,
+        found: f64,
+    },
     #[error("expected {expected} columns, found {actual}")]
     ColumnCount { expected: usize, actual: usize },
     #[error("invalid {column}: {value:?}")]
@@ -484,6 +525,73 @@ mod tests {
         .unwrap();
         assert_eq!(run.peak_count(), 2);
         assert!(run.schema().has_assignments);
+    }
+
+    #[test]
+    fn groups_nonconsecutive_peak_ids_and_preserves_candidate_order() {
+        let csv = format!(
+            "{HEADER}{}{}{}{}",
+            csv_row(7, "C7 H8 O2", Polarity::Negative),
+            csv_row(3, "C8 H10 O2", Polarity::Negative),
+            csv_row(7, "C9 H12 O2", Polarity::Negative),
+            csv_row(7, "C6 H6 O6 [H]", Polarity::Negative),
+        );
+        // Radical rows are buffered in Infer mode until the [H] row decides.
+        for mode in [PolarityMode::Infer, PolarityMode::Known(Polarity::Negative)] {
+            let run = read_csv(&csv, mode, 0.01).unwrap();
+            assert_eq!(run.peak_count(), 2);
+            assert_eq!(run.peak_ids().unwrap(), [7, 3]);
+            let assignments = run.assignments().unwrap();
+            assert_eq!(assignments.assignment_count(), 4);
+            let expected = [
+                build_assignment("C7 H8 O2", None, Polarity::Negative).unwrap(),
+                build_assignment("C9 H12 O2", None, Polarity::Negative).unwrap(),
+                build_assignment("C6 H6 O6", Some("H"), Polarity::Negative).unwrap(),
+            ];
+            assert_eq!(assignments.candidates(0).unwrap(), expected);
+            assert_eq!(
+                assignments.candidates(1).unwrap(),
+                [build_assignment("C8 H10 O2", None, Polarity::Negative).unwrap()]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_measurements_for_duplicate_peak_ids() {
+        let row = csv_row(7, "C6 H6 O6 [H]", Polarity::Positive);
+        for (replacement, expected_column) in [(",2,1,", "Peak m/z"), (",1,2,", "Intensity")] {
+            let conflicting = row.replacen(",1,1,", replacement, 1);
+            let csv = format!("{HEADER}{row}{conflicting}");
+            assert!(matches!(
+                read_csv(&csv, PolarityMode::Infer, DEFAULT_MZ_CHECK_TOLERANCE_MZ),
+                Err(ComposerReadError::Row {
+                    line: 3,
+                    source: ComposerRowError::ConflictingPeakData {
+                        peak_id: 7,
+                        column,
+                        expected: 1.0,
+                        found: 2.0,
+                    },
+                }) if column == expected_column
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_each_assignment_for_duplicate_peak_ids() {
+        let row = csv_row(7, "C6 H6 O6 [H]", Polarity::Positive);
+        let invalid = row.replace(",3.5\n", ",9.0\n");
+        assert!(matches!(
+            read_csv(
+                &format!("{HEADER}{row}{invalid}"),
+                PolarityMode::Infer,
+                DEFAULT_MZ_CHECK_TOLERANCE_MZ,
+            ),
+            Err(ComposerReadError::Row {
+                line: 3,
+                source: ComposerRowError::DbeMismatch { .. },
+            })
+        ));
     }
 
     #[test]
