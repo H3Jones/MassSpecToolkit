@@ -23,14 +23,16 @@ use ms_core::{
     run::{PeakAssignments, PeakColumns, Polarity, Run, RunError, SourceInfo},
 };
 
+const DEFAULT_MZ_CHECK_TOLERANCE_MZ: f64 = 1e-6;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposerReadOptions {
     pub source_id: String,
     pub filename: String,
     pub polarity: Polarity,
     /// Maximum allowed difference between our calculated m/z and the file's
-    /// "Assigned m/z", in ppm.
-    pub mz_check_tolerance_ppm: f64,
+    /// "Assigned m/z", in m/z.
+    pub mz_check_tolerance_mz: f64,
 }
 
 impl default::Default for ComposerReadOptions {
@@ -39,7 +41,7 @@ impl default::Default for ComposerReadOptions {
             source_id: String::new(),
             filename: String::new(),
             polarity: Polarity::Positive,
-            mz_check_tolerance_ppm: 0.01,
+            mz_check_tolerance_mz: DEFAULT_MZ_CHECK_TOLERANCE_MZ,
         }
     }
 }
@@ -52,7 +54,7 @@ impl ComposerReadOptions {
             source_id: filename.clone(),
             filename,
             polarity,
-            mz_check_tolerance_ppm: 0.01,
+            mz_check_tolerance_mz: DEFAULT_MZ_CHECK_TOLERANCE_MZ,
         }
     }
 }
@@ -201,7 +203,7 @@ impl ComposerRow {
 
         //validate our assignment against the assigned m/z
         let calculated = assignment.ion().mass_to_charge();
-        if (calculated - assigned_mz).abs() > 1e-6 {
+        if (calculated - assigned_mz).abs() > options.mz_check_tolerance_mz {
             return Err(ComposerRowError::AssignedMzMismatch {
                 file: assigned_mz,
                 calculated,
