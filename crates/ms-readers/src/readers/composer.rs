@@ -27,7 +27,8 @@ use ms_core::{
     run::{PeakAssignments, PeakColumns, Polarity, Run, RunError, SourceInfo},
 };
 
-const DEFAULT_MZ_CHECK_TOLERANCE_MZ: f64 = 1e-6;
+// 1e-6 seems reasonable however have seen some rounding differences
+const DEFAULT_MZ_CHECK_TOLERANCE_MZ: f64 = 2e-6;
 
 /// How the ion polarity is determined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
