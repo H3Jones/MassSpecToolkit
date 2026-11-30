@@ -74,37 +74,8 @@ impl Adduct {
     /// correction remain on `Ion`.
     pub fn neutral_formula(&self, ion: &Ion) -> Result<Formula, AdductError> {
         let mut atom_counts = ion.formula().atom_counts().to_vec();
-        for term in &self.terms {
-            for term_count in term.formula.atom_counts() {
-                let delta = term_count
-                    .count
-                    .checked_mul(i32::from(term.count()))
-                    .ok_or(AdductError::AtomCountOverflow)?;
-                let delta = match term.sign {
-                    AdductTermSign::Add => delta,
-                    AdductTermSign::Remove => {
-                        delta.checked_neg().ok_or(AdductError::AtomCountOverflow)?
-                    }
-                };
-                let neutral_delta = delta.checked_neg().ok_or(AdductError::AtomCountOverflow)?;
-                if let Some(existing) = atom_counts
-                    .iter_mut()
-                    .find(|count| count.atom == term_count.atom)
-                {
-                    existing.count = existing
-                        .count
-                        .checked_add(neutral_delta)
-                        .ok_or(AdductError::AtomCountOverflow)?;
-                } else {
-                    atom_counts.push(AtomCount {
-                        atom: term_count.atom,
-                        count: neutral_delta,
-                    });
-                }
-            }
-        }
+        self.apply_terms(&mut atom_counts, TermDirection::ToNeutral)?;
 
-        atom_counts.retain(|count| count.count != 0);
         for count in &mut atom_counts {
             if count.count < 0 {
                 return Err(AdductError::NegativeNeutralAtomCount);
@@ -117,6 +88,70 @@ impl Adduct {
         sort_by_hill_order(&mut atom_counts);
         Formula::from_atom_counts(atom_counts).map_err(|_| AdductError::EmptyNeutralFormula)
     }
+
+    /// Derives the ion composition from a neutral formula; the inverse of
+    /// [`Adduct::neutral_formula`].
+    pub fn ion_formula(&self, neutral: &Formula) -> Result<Formula, AdductError> {
+        let mut atom_counts = neutral.atom_counts().to_vec();
+        for count in &mut atom_counts {
+            count.count = count
+                .count
+                .checked_mul(i32::from(self.molecules()))
+                .ok_or(AdductError::AtomCountOverflow)?;
+        }
+        self.apply_terms(&mut atom_counts, TermDirection::ToIon)?;
+
+        if atom_counts.iter().any(|count| count.count < 0) {
+            return Err(AdductError::NegativeIonAtomCount);
+        }
+        sort_by_hill_order(&mut atom_counts);
+        Formula::from_atom_counts(atom_counts).map_err(|_| AdductError::EmptyIonFormula)
+    }
+
+    /// Adds each term's atoms (towards the ion) or subtracts them (towards the
+    /// neutral), then drops atoms whose count becomes zero.
+    fn apply_terms(
+        &self,
+        atom_counts: &mut Vec<AtomCount>,
+        direction: TermDirection,
+    ) -> Result<(), AdductError> {
+        for term in &self.terms {
+            let add = (term.sign == AdductTermSign::Add) == (direction == TermDirection::ToIon);
+            for term_count in term.formula.atom_counts() {
+                let delta = term_count
+                    .count
+                    .checked_mul(i32::from(term.count()))
+                    .ok_or(AdductError::AtomCountOverflow)?;
+                let delta = if add {
+                    delta
+                } else {
+                    delta.checked_neg().ok_or(AdductError::AtomCountOverflow)?
+                };
+                if let Some(existing) = atom_counts
+                    .iter_mut()
+                    .find(|count| count.atom == term_count.atom)
+                {
+                    existing.count = existing
+                        .count
+                        .checked_add(delta)
+                        .ok_or(AdductError::AtomCountOverflow)?;
+                } else {
+                    atom_counts.push(AtomCount {
+                        atom: term_count.atom,
+                        count: delta,
+                    });
+                }
+            }
+        }
+        atom_counts.retain(|count| count.count != 0);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TermDirection {
+    ToIon,
+    ToNeutral,
 }
 
 /// A chemical interpretation of an ion, optionally linked to its neutral molecule.
@@ -133,6 +168,25 @@ impl Assignment {
             adduct.neutral_formula(&ion)?;
         }
         Ok(Self { ion, adduct })
+    }
+
+    /// Creates an assignment by building the ion from a neutral formula and an
+    /// adduct. `None` means a radical ion (`[M]`): the ion has the neutral
+    /// composition and the stored adduct is empty, so the neutral stays known.
+    pub fn from_neutral(
+        neutral: Formula,
+        adduct: Option<Adduct>,
+        charge: Charge,
+    ) -> Result<Self, AdductError> {
+        let adduct = adduct.unwrap_or(Adduct {
+            molecules: std::num::NonZeroU8::MIN,
+            terms: Vec::new(),
+        });
+        let ion = Ion::new(adduct.ion_formula(&neutral)?, charge);
+        Ok(Self {
+            ion,
+            adduct: Some(adduct),
+        })
     }
 
     pub fn ion(&self) -> &Ion {
@@ -160,6 +214,8 @@ pub enum AdductError {
     NegativeNeutralAtomCount,
     NeutralAtomCountNotDivisible,
     EmptyNeutralFormula,
+    NegativeIonAtomCount,
+    EmptyIonFormula,
 }
 
 impl std::fmt::Display for AdductError {
@@ -177,6 +233,8 @@ impl std::fmt::Display for AdductError {
                 f.write_str("adduct atom counts are not divisible by the molecule count")
             }
             Self::EmptyNeutralFormula => f.write_str("adduct produces an empty neutral formula"),
+            Self::NegativeIonAtomCount => f.write_str("adduct leaves a negative ion atom count"),
+            Self::EmptyIonFormula => f.write_str("adduct produces an empty ion formula"),
         }
     }
 }
@@ -704,6 +762,49 @@ mod tests {
         assert_eq!(
             assignment.neutral_formula().unwrap().unwrap().to_string(),
             "C2H8O2"
+        );
+    }
+
+    #[test]
+    fn from_neutral_builds_ion_that_round_trips_to_neutral() {
+        let neutral = Formula::parse("C2H8O2").unwrap();
+        let adduct = Adduct::new(
+            2,
+            vec![
+                term(AdductTermSign::Remove, 1, "H2O"),
+                term(AdductTermSign::Add, 1, "NH4"),
+                term(AdductTermSign::Add, 1, "Na"),
+            ],
+        )
+        .unwrap();
+        let assignment =
+            Assignment::from_neutral(neutral.clone(), Some(adduct), Charge::positive(1).unwrap())
+                .unwrap();
+
+        assert_eq!(assignment.ion().formula().to_string(), "C4H18NNaO3");
+        assert_eq!(assignment.neutral_formula().unwrap(), Some(neutral));
+    }
+
+    #[test]
+    fn from_neutral_without_adduct_is_a_radical_ion() {
+        let neutral = Formula::parse("CH4O").unwrap();
+        let assignment =
+            Assignment::from_neutral(neutral.clone(), None, Charge::positive(1).unwrap()).unwrap();
+
+        assert_eq!(assignment.ion().formula(), &neutral);
+        assert_eq!(assignment.neutral_formula().unwrap(), Some(neutral));
+    }
+
+    #[test]
+    fn from_neutral_rejects_removing_absent_atoms() {
+        let adduct = Adduct::new(1, vec![term(AdductTermSign::Remove, 1, "Cl")]).unwrap();
+        assert_eq!(
+            Assignment::from_neutral(
+                Formula::parse("CH4").unwrap(),
+                Some(adduct),
+                Charge::negative(1).unwrap()
+            ),
+            Err(AdductError::NegativeIonAtomCount)
         );
     }
 
