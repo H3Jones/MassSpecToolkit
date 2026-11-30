@@ -6,14 +6,18 @@
 //! 2. [`ComposerRow`]: a measured peak plus a validated [`Assignment`], built by
 //!    [`ComposerRow::from_raw`].
 //!
-//! Derived columns (Class, DBE, atom counts, ppm/mDa error) are ignored; they
-//! are recalculated from the formula. Polarity is not recorded in the file, so
-//! the caller supplies it.
+//! Derived columns (Class, atom counts, ppm/mDa error) are ignored; they are
+//! recalculated from the formula. The DBE column (the ion's DBE) is checked on
+//! every row.
+//!
+//! Polarity is not recorded in the file. The caller either supplies it
+//! ([`PolarityMode::Known`]) or lets the reader infer it ([`PolarityMode::Infer`]):
+//! a `[H]` row's DBE differs from the neutral's by -0.5 for `[M+H]+` and +0.5
+//! for `[M-H]-`, and a radical's assigned m/z differs by two electron masses.
+//! Either way every row is checked against the polarity, and a row that only
+//! fits the other polarity is reported as [`ComposerRowError::PolarityMismatch`].
 
-use std::{
-    default,
-    io::{BufRead, BufReader, Read},
-};
+use std::io::{BufRead, BufReader, Read};
 
 use ms_core::{
     assignment::{Adduct, AdductError, AdductTerm, AdductTermSign, Assignment},
@@ -25,35 +29,52 @@ use ms_core::{
 
 const DEFAULT_MZ_CHECK_TOLERANCE_MZ: f64 = 1e-6;
 
+/// How the ion polarity is determined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolarityMode {
+    /// Every row must fit this polarity.
+    Known(Polarity),
+    /// Taken from the first row that fits only one polarity; every row must
+    /// then fit it. Rows that fit both are held until a decisive row is found.
+    Infer,
+}
+
+impl From<Polarity> for PolarityMode {
+    fn from(polarity: Polarity) -> Self {
+        Self::Known(polarity)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposerReadOptions {
     pub source_id: String,
     pub filename: String,
-    pub polarity: Polarity,
+    pub polarity: PolarityMode,
     /// Maximum allowed difference between our calculated m/z and the file's
     /// "Assigned m/z", in m/z.
     pub mz_check_tolerance_mz: f64,
 }
 
-impl default::Default for ComposerReadOptions {
+impl Default for ComposerReadOptions {
     fn default() -> Self {
         Self {
             source_id: String::new(),
             filename: String::new(),
-            polarity: Polarity::Positive,
+            polarity: PolarityMode::Infer,
             mz_check_tolerance_mz: DEFAULT_MZ_CHECK_TOLERANCE_MZ,
         }
     }
 }
 
 impl ComposerReadOptions {
-    /// Uses the filename as the source ID.
-    pub fn new(filename: impl Into<String>, polarity: Polarity) -> Self {
+    /// Uses the filename as the source ID. Accepts a [`Polarity`] (known) or a
+    /// [`PolarityMode`].
+    pub fn new(filename: impl Into<String>, polarity: impl Into<PolarityMode>) -> Self {
         let filename = filename.into();
         Self {
             source_id: filename.clone(),
             filename,
-            polarity,
+            polarity: polarity.into(),
             mz_check_tolerance_mz: DEFAULT_MZ_CHECK_TOLERANCE_MZ,
         }
     }
@@ -68,12 +89,13 @@ struct ComposerColumns {
     assigned_mz: usize,
     formula: usize,
     adduct: usize,
+    dbe: usize,
     column_count: usize,
 }
 
 impl ComposerColumns {
     /// Finds required columns by (trimmed) header name: `Peak #`, `Peak m/z`,
-    /// `Intensity`, `Assigned m/z`, `Formula`, `Adduct`. Returns
+    /// `Intensity`, `Assigned m/z`, `Formula`, `Adduct`, `DBE`. Returns
     /// [`ComposerReadError::MissingColumn`] for the first one not present.
     fn from_header(header: &str) -> Result<Self, ComposerReadError> {
         let names: Vec<&str> = header.split(',').map(str::trim).collect();
@@ -92,6 +114,7 @@ impl ComposerColumns {
             assigned_mz: required("Assigned m/z")?,
             formula: required("Formula")?,
             adduct: required("Adduct")?,
+            dbe: required("DBE")?,
             column_count: names.len(),
         })
     }
@@ -108,6 +131,8 @@ pub struct RawComposerRow<'a> {
     pub formula: &'a str,
     /// e.g. `H`, or empty for a radical ion.
     pub adduct: &'a str,
+    /// The ion's DBE, e.g. `4.5`.
+    pub dbe: &'a str,
 }
 
 impl<'a> RawComposerRow<'a> {
@@ -126,6 +151,7 @@ impl<'a> RawComposerRow<'a> {
             assigned_mz: fields[columns.assigned_mz],
             formula: fields[columns.formula],
             adduct: fields[columns.adduct],
+            dbe: fields[columns.dbe],
         })
     }
 }
@@ -140,11 +166,13 @@ pub struct ComposerRow {
 }
 
 impl ComposerRow {
-    /// Validates numbers, normalizes the formula, builds the ion and adduct, and
-    /// cross-checks the calculated m/z against `raw.assigned_mz`.
+    /// Validates numbers, normalizes the formula, builds the ion and adduct for
+    /// `polarity`, and cross-checks the ion against `raw.dbe` and
+    /// `raw.assigned_mz`.
     pub fn from_raw(
         raw: &RawComposerRow<'_>,
-        options: &ComposerReadOptions,
+        polarity: Polarity,
+        mz_check_tolerance_mz: f64,
     ) -> Result<Self, ComposerRowError> {
         let peak_id = raw
             .peak_id
@@ -178,17 +206,34 @@ impl ComposerRow {
                     value: raw.assigned_mz.to_string(),
                 })?;
 
+        let file_dbe = raw
+            .dbe
+            .parse::<f64>()
+            .map_err(|_| ComposerRowError::InvalidNumber {
+                column: "DBE",
+                value: raw.dbe.to_string(),
+            })?;
+
         // parse the formula and adduct
         let (neutral, adduct) = split_adduct_suffix(raw.formula)?;
 
         // check if the adduct in the raw row matches the expected adduct
         check_adduct_mismatch(raw, adduct)?;
 
-        let assignment: Assignment = build_assignment(neutral, adduct, options.polarity)?;
+        let assignment: Assignment = build_assignment(neutral, adduct, polarity)?;
+
+        let calculated_dbe = assignment.ion().formula().dbe();
+        // Ion DBEs are multiples of 0.5, which f64 represents exactly.
+        if calculated_dbe != file_dbe {
+            return Err(ComposerRowError::DbeMismatch {
+                file: file_dbe,
+                calculated: calculated_dbe,
+            });
+        }
 
         //validate our assignment against the assigned m/z
         let calculated = assignment.ion().mass_to_charge();
-        if (calculated - assigned_mz).abs() > options.mz_check_tolerance_mz {
+        if (calculated - assigned_mz).abs() > mz_check_tolerance_mz {
             return Err(ComposerRowError::AssignedMzMismatch {
                 file: assigned_mz,
                 calculated,
@@ -260,31 +305,62 @@ fn build_assignment(
 
 /// Reads a Composer export into a flat [`Run`] with one assignment per peak.
 ///
-/// Source `Peak #` values become peak IDs.
+/// Source `Peak #` values become peak IDs. The polarity used (known or
+/// inferred) is carried by each assignment's ion charge.
 pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, ComposerReadError> {
     let mut lines = BufReader::new(input).lines();
     let header = lines.next().ok_or(ComposerReadError::MissingHeader)??;
     let columns = ComposerColumns::from_header(header.trim_start_matches('\u{feff}'))?;
+    let tolerance = options.mz_check_tolerance_mz;
+
+    let mut polarity = match options.polarity {
+        PolarityMode::Known(polarity) => Some(polarity),
+        PolarityMode::Infer => None,
+    };
+    // Rows that fit both polarities, held until a decisive row is found.
+    let mut pending: Vec<(usize, String)> = Vec::new();
 
     let mut peak_id = Vec::new();
     let mut peaks = PeakColumns::default();
     let mut assignments = PeakAssignments::new();
+    let mut push = |row: ComposerRow| {
+        peak_id.push(row.peak_id);
+        peaks.mz.push(row.mz);
+        peaks.intensity.push(row.intensity);
+        assignments.push_peak([row.assignment]);
+    };
+    let row_error = |line: usize| move |source| ComposerReadError::Row { line, source };
+
     for (index, line) in lines.enumerate() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let line_number = index + 2;
-        let row = RawComposerRow::split(&line, &columns)
-            .and_then(|raw| ComposerRow::from_raw(&raw, options))
-            .map_err(|source| ComposerReadError::Row {
-                line: line_number,
-                source,
-            })?;
-        peak_id.push(row.peak_id);
-        peaks.mz.push(row.mz);
-        peaks.intensity.push(row.intensity);
-        assignments.push_peak([row.assignment]);
+        let raw = RawComposerRow::split(&line, &columns).map_err(row_error(line_number))?;
+
+        if let Some(polarity) = polarity {
+            push(row_with_polarity(&raw, polarity, tolerance).map_err(row_error(line_number))?);
+            continue;
+        }
+        match infer_row_polarity(&raw, tolerance).map_err(row_error(line_number))? {
+            Some((inferred, row)) => {
+                polarity = Some(inferred);
+                for (pending_line, pending_text) in pending.drain(..) {
+                    let pending_raw = RawComposerRow::split(&pending_text, &columns)
+                        .map_err(row_error(pending_line))?;
+                    push(
+                        row_with_polarity(&pending_raw, inferred, tolerance)
+                            .map_err(row_error(pending_line))?,
+                    );
+                }
+                push(row);
+            }
+            None => pending.push((line_number, line)),
+        }
+    }
+    if !pending.is_empty() {
+        return Err(ComposerReadError::AmbiguousPolarity);
     }
 
     let source = SourceInfo {
@@ -294,6 +370,50 @@ pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, Com
         rt_unit: None,
     };
     Ok(Run::flat(source, peak_id, peaks)?.with_assignments(assignments)?)
+}
+
+fn opposite(polarity: Polarity) -> Polarity {
+    match polarity {
+        Polarity::Positive => Polarity::Negative,
+        Polarity::Negative => Polarity::Positive,
+    }
+}
+
+/// Builds the row for `polarity`. If that fails but the opposite polarity fits,
+/// reports [`ComposerRowError::PolarityMismatch`] instead of the raw check
+/// failure. The second attempt only runs on the error path.
+fn row_with_polarity(
+    raw: &RawComposerRow<'_>,
+    polarity: Polarity,
+    tolerance: f64,
+) -> Result<ComposerRow, ComposerRowError> {
+    ComposerRow::from_raw(raw, polarity, tolerance).map_err(|error| {
+        let found = opposite(polarity);
+        match ComposerRow::from_raw(raw, found, tolerance) {
+            Ok(_) => ComposerRowError::PolarityMismatch {
+                expected: polarity,
+                found,
+            },
+            Err(_) => error,
+        }
+    })
+}
+
+/// Returns the polarity and row when exactly one polarity fits, `None` when
+/// both fit, and the positive-polarity error when neither does.
+fn infer_row_polarity(
+    raw: &RawComposerRow<'_>,
+    tolerance: f64,
+) -> Result<Option<(Polarity, ComposerRow)>, ComposerRowError> {
+    match (
+        ComposerRow::from_raw(raw, Polarity::Positive, tolerance),
+        ComposerRow::from_raw(raw, Polarity::Negative, tolerance),
+    ) {
+        (Ok(row), Err(_)) => Ok(Some((Polarity::Positive, row))),
+        (Err(_), Ok(row)) => Ok(Some((Polarity::Negative, row))),
+        (Ok(_), Ok(_)) => Ok(None),
+        (Err(error), Err(_)) => Err(error),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -309,6 +429,11 @@ pub enum ComposerReadError {
         line: usize,
         source: ComposerRowError,
     },
+    #[error(
+        "polarity could not be inferred: every row fits both polarities; \
+         use PolarityMode::Known or a tighter m/z tolerance"
+    )]
+    AmbiguousPolarity,
     #[error(transparent)]
     Run(#[from] RunError),
 }
@@ -328,6 +453,10 @@ pub enum ComposerRowError {
     Adduct(#[from] AdductError),
     #[error("calculated m/z {calculated} disagrees with assigned m/z {file}")]
     AssignedMzMismatch { file: f64, calculated: f64 },
+    #[error("calculated ion DBE {calculated} disagrees with DBE column {file}")]
+    DbeMismatch { file: f64, calculated: f64 },
+    #[error("row fits {found:?} polarity, expected {expected:?}")]
+    PolarityMismatch { expected: Polarity, found: Polarity },
 }
 
 #[cfg(test)]
@@ -339,9 +468,9 @@ mod tests {
     #[test]
     fn reads_inline_rows() {
         let csv = concat!(
-            "Adduct,Peak #,Peak m/z,Class,Intensity,Assigned m/z,Formula\n",
-            "H,1234,175.02,unknown,123456,175.023714,C6 H6 O6 [H]\n",
-            "H,1235,175.03,unknown,654321,175.023714,C6 H6 O6 [H]\n",
+            "Adduct,Peak #,Peak m/z,Class,Intensity,Assigned m/z,Formula,DBE\n",
+            "H,1234,175.02,unknown,123456,175.023714,C6 H6 O6 [H],3.5\n",
+            "H,1235,175.03,unknown,654321,175.023714,C6 H6 O6 [H],3.5\n",
         );
         let run = read(
             std::io::Cursor::new(csv),
@@ -355,7 +484,7 @@ mod tests {
     #[test]
     fn resolves_columns_from_header() {
         let columns = ComposerColumns::from_header(
-            "Adduct, Peak #, Peak m/z, Class, Intensity, Assigned m/z, Formula",
+            "Adduct, Peak #, Peak m/z, Class, Intensity, Assigned m/z, Formula, DBE",
         )
         .unwrap();
         assert_eq!(
@@ -367,7 +496,8 @@ mod tests {
                 assigned_mz: 5,
                 formula: 6,
                 adduct: 0,
-                column_count: 7,
+                dbe: 7,
+                column_count: 8,
             }
         );
     }
@@ -404,6 +534,7 @@ mod tests {
             assigned_mz: "1",
             formula: "C6 H6 [H]",
             adduct: "H",
+            dbe: "3.5",
         };
         assert!(check_adduct_mismatch(&raw, Some("H")).is_ok());
         assert!(matches!(
@@ -417,7 +548,7 @@ mod tests {
         raw.adduct = "";
         assert!(check_adduct_mismatch(&raw, None).is_ok());
         assert!(matches!(
-            ComposerRow::from_raw(&raw, &ComposerReadOptions::default()),
+            ComposerRow::from_raw(&raw, Polarity::Positive, DEFAULT_MZ_CHECK_TOLERANCE_MZ),
             Err(ComposerRowError::AdductMismatch { .. })
         ));
     }
@@ -451,7 +582,6 @@ mod tests {
 
     #[test]
     fn composer_row_from_raw() {
-        let options = ComposerReadOptions::default();
         let raw_row = RawComposerRow {
             peak_id: "1234",
             mz: "175.02",
@@ -459,8 +589,11 @@ mod tests {
             assigned_mz: "175.023714",
             formula: "C6 H6 O6 [H]",
             adduct: "H",
+            dbe: "3.5",
         };
-        let composer_row = ComposerRow::from_raw(&raw_row, &options).unwrap();
+        let composer_row =
+            ComposerRow::from_raw(&raw_row, Polarity::Positive, DEFAULT_MZ_CHECK_TOLERANCE_MZ)
+                .unwrap();
         assert_eq!(composer_row.peak_id, 1234);
         assert_eq!(composer_row.mz, 175.02);
         assert_eq!(composer_row.intensity, 123456.0);
@@ -474,5 +607,161 @@ mod tests {
             Charge::Positive(std::num::NonZeroU8::MIN),
         );
         assert_eq!(ion, &expected_ion);
+    }
+
+    const HEADER: &str = "Peak #,Peak m/z,Intensity,Assigned m/z,Formula,Adduct,DBE\n";
+
+    /// A Composer row whose Assigned m/z and DBE are calculated for `polarity`.
+    fn csv_row(peak_id: u64, formula: &str, polarity: Polarity) -> String {
+        let (neutral, adduct) = split_adduct_suffix(formula).unwrap();
+        let assignment = build_assignment(neutral, adduct, polarity).unwrap();
+        let ion = assignment.ion();
+        format!(
+            "{peak_id},1,1,{mz:.6},{formula},{adduct},{dbe:.1}\n",
+            mz = ion.mass_to_charge(),
+            adduct = adduct.unwrap_or(""),
+            dbe = ion.formula().dbe(),
+        )
+    }
+
+    fn read_csv(
+        csv: &str,
+        polarity: impl Into<PolarityMode>,
+        tolerance: f64,
+    ) -> Result<Run, ComposerReadError> {
+        let mut options = ComposerReadOptions::new("inline", polarity);
+        options.mz_check_tolerance_mz = tolerance;
+        read(std::io::Cursor::new(csv), &options)
+    }
+
+    fn charges(run: &Run) -> Vec<Charge> {
+        let assignments = run.assignments().unwrap();
+        (0..assignments.len())
+            .map(|row| *assignments.candidates(row).unwrap()[0].ion().charge())
+            .collect()
+    }
+
+    /// A positive-mode file with protonated, isotope, and radical rows.
+    fn positive_csv() -> String {
+        [
+            HEADER.to_string(),
+            csv_row(1, "C21 H34 [H]", Polarity::Positive),
+            csv_row(2, "C23 13C1 H38 [H]", Polarity::Positive),
+            csv_row(3, "C7 H8 O2", Polarity::Positive),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn infers_positive_polarity() {
+        let run = read_csv(
+            &positive_csv(),
+            PolarityMode::Infer,
+            DEFAULT_MZ_CHECK_TOLERANCE_MZ,
+        )
+        .unwrap();
+        assert_eq!(run.peak_count(), 3);
+        assert!(
+            charges(&run)
+                .iter()
+                .all(|charge| matches!(charge, Charge::Positive(_)))
+        );
+    }
+
+    #[test]
+    fn rejects_known_polarity_that_does_not_fit_the_data() {
+        let error = read_csv(
+            &positive_csv(),
+            Polarity::Negative,
+            DEFAULT_MZ_CHECK_TOLERANCE_MZ,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ComposerReadError::Row {
+                line: 2,
+                source: ComposerRowError::PolarityMismatch {
+                    expected: Polarity::Negative,
+                    found: Polarity::Positive,
+                },
+            }
+        ));
+    }
+
+    #[test]
+    fn infers_negative_polarity_and_rejects_later_positive_rows() {
+        let negative = [
+            csv_row(1, "C6 H6 O6 [H]", Polarity::Negative),
+            csv_row(2, "C7 H8 O2", Polarity::Negative),
+        ]
+        .concat();
+        let run = read_csv(
+            &format!("{HEADER}{negative}"),
+            PolarityMode::Infer,
+            DEFAULT_MZ_CHECK_TOLERANCE_MZ,
+        )
+        .unwrap();
+        assert!(
+            charges(&run)
+                .iter()
+                .all(|charge| matches!(charge, Charge::Negative(_)))
+        );
+
+        let mixed = format!(
+            "{HEADER}{negative}{}",
+            csv_row(3, "C6 H6 O6 [H]", Polarity::Positive)
+        );
+        assert!(matches!(
+            read_csv(&mixed, PolarityMode::Infer, DEFAULT_MZ_CHECK_TOLERANCE_MZ),
+            Err(ComposerReadError::Row {
+                line: 4,
+                source: ComposerRowError::PolarityMismatch {
+                    expected: Polarity::Negative,
+                    found: Polarity::Positive,
+                },
+            })
+        ));
+    }
+
+    #[test]
+    fn holds_ambiguous_rows_until_a_decisive_row() {
+        // With a 0.01 m/z tolerance a radical fits both polarities (they differ
+        // by two electron masses), but the `[H]` row's DBE still decides.
+        let radical = csv_row(1, "C7 H8 O2", Polarity::Negative);
+        let protonated = csv_row(2, "C6 H6 O6 [H]", Polarity::Negative);
+
+        let run = read_csv(
+            &format!("{HEADER}{radical}{protonated}"),
+            PolarityMode::Infer,
+            0.01,
+        )
+        .unwrap();
+        assert_eq!(run.peak_ids().unwrap(), [1, 2]);
+        assert!(
+            charges(&run)
+                .iter()
+                .all(|charge| matches!(charge, Charge::Negative(_)))
+        );
+
+        assert!(matches!(
+            read_csv(&format!("{HEADER}{radical}"), PolarityMode::Infer, 0.01),
+            Err(ComposerReadError::AmbiguousPolarity)
+        ));
+    }
+
+    #[test]
+    fn rejects_dbe_column_that_fits_neither_polarity() {
+        let row = csv_row(1, "C6 H6 O6 [H]", Polarity::Positive).replace(",3.5\n", ",9.0\n");
+        assert!(matches!(
+            read_csv(
+                &format!("{HEADER}{row}"),
+                Polarity::Positive,
+                DEFAULT_MZ_CHECK_TOLERANCE_MZ
+            ),
+            Err(ComposerReadError::Row {
+                source: ComposerRowError::DbeMismatch { .. },
+                ..
+            })
+        ));
     }
 }
