@@ -6,4 +6,4 @@ publish = false
 
 [dependencies]
 ms-core = { path = "../ms-core" }
-ms-readers = { path = "../ms-readers", default-features = false, features = ["txt"] }
+ms-readers = { path = "../ms-readers", default-features = false, features = ["txt", "composer"] }
