@@ -278,8 +278,8 @@ fn check_adduct_mismatch(
 
 /// Builds the ion (neutral + adduct, charge ±1 from polarity) and its assignment.
 /// No adduct implies a radical ion: the neutral formula with an empty adduct.
-/// The adduct is added in positive mode (`[M+H]+`) and removed in negative
-/// mode (`[M-H]-`).
+/// `[H]` is added in positive mode (`[M+H]+`) and removed in negative mode
+/// (`[M-H]-`); any other adduct is always added (`[M+Na]+`, `[M+Cl]-`).
 fn build_assignment(
     neutral: &str,
     adduct: Option<&str>,
@@ -293,9 +293,13 @@ fn build_assignment(
     };
 
     let one = std::num::NonZeroU8::MIN;
-    let (charge, sign) = match polarity {
-        Polarity::Positive => (Charge::Positive(one), AdductTermSign::Add),
-        Polarity::Negative => (Charge::Negative(one), AdductTermSign::Remove),
+    let charge = match polarity {
+        Polarity::Positive => Charge::Positive(one),
+        Polarity::Negative => Charge::Negative(one),
+    };
+    let sign = match (adduct, polarity) {
+        (Some("H"), Polarity::Negative) => AdductTermSign::Remove,
+        _ => AdductTermSign::Add,
     };
 
     let adduct = adduct_formula
@@ -579,6 +583,9 @@ mod tests {
         assert_assignment_ion("C24 H42 O1", Some("H"), Polarity::Negative, "C24 H41 O1");
         assert_assignment_ion("C24 H42 O1", None, Polarity::Positive, "C24 H42 O1");
         assert_assignment_ion("C24 H42 O1", None, Polarity::Negative, "C24 H42 O1");
+        assert_assignment_ion("C9 H18 O3", Some("Na"), Polarity::Positive, "C9 H18 Na1 O3");
+        assert_assignment_ion("C9 H18 O3", Some("Cl"), Polarity::Negative, "C9 H18 Cl1 O3");
+        assert_assignment_ion("C9 H18 O3", Some("Cl"), Polarity::Positive, "C9 H18 Cl1 O3");
     }
 
     #[test]
