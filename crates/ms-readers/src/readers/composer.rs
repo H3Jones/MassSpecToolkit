@@ -146,8 +146,6 @@ impl ComposerRow {
         raw: &RawComposerRow<'_>,
         options: &ComposerReadOptions,
     ) -> Result<Self, ComposerRowError> {
-        let _ = (raw, options);
-
         let peak_id = raw
             .peak_id
             .parse::<u64>()
@@ -182,24 +180,11 @@ impl ComposerRow {
 
         // parse the formula and adduct
         let (neutral, adduct) = split_adduct_suffix(raw.formula)?;
-        if let Some(adduct_str) = adduct {
-            if adduct_str != raw.adduct {
-                return Err(ComposerRowError::AdductMismatch {
-                    formula: raw.formula.to_string(),
-                    column: "Adduct".to_owned(),
-                });
-            }
-        }
+
+        // check if the adduct in the raw row matches the expected adduct
+        check_adduct_mismatch(raw, adduct)?;
 
         let assignment: Assignment = build_assignment(neutral, adduct, options.polarity)?;
-
-        let calculated = assignment.ion().mass_to_charge();
-        if (calculated - assigned_mz).abs() > 1e-6 {
-            return Err(ComposerRowError::AssignedMzMismatch {
-                file: assigned_mz,
-                calculated,
-            });
-        }
 
         //validate our assignment against the assigned m/z
         let calculated = assignment.ion().mass_to_charge();
@@ -230,6 +215,19 @@ fn split_adduct_suffix(formula: &str) -> Result<(&str, Option<&str>), ComposerRo
         }
     }
     Ok((formula, None))
+}
+
+fn check_adduct_mismatch(
+    raw: &RawComposerRow<'_>,
+    adduct: Option<&str>,
+) -> Result<(), ComposerRowError> {
+    if adduct.unwrap_or("") != raw.adduct {
+        return Err(ComposerRowError::AdductMismatch {
+            formula: raw.formula.to_string(),
+            column: raw.adduct.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Builds the ion (neutral + adduct, charge ±1 from polarity) and its assignment.
@@ -334,10 +332,7 @@ pub enum ComposerRowError {
 
 #[cfg(test)]
 mod tests {
-    use ms_core::{
-        assignment,
-        ion::{self, Ion},
-    };
+    use ms_core::ion::Ion;
 
     use super::*;
 
@@ -398,6 +393,33 @@ mod tests {
         let (body, adduct) = split_adduct_suffix(formula).unwrap();
         assert_eq!(body, "C23 H34");
         assert_eq!(adduct, None);
+    }
+
+    #[test]
+    fn checks_adduct_mismatch() {
+        let mut raw = RawComposerRow {
+            peak_id: "1",
+            mz: "1",
+            intensity: "1",
+            assigned_mz: "1",
+            formula: "C6 H6 [H]",
+            adduct: "H",
+        };
+        assert!(check_adduct_mismatch(&raw, Some("H")).is_ok());
+        assert!(matches!(
+            check_adduct_mismatch(&raw, Some("Na")),
+            Err(ComposerRowError::AdductMismatch { .. })
+        ));
+        assert!(matches!(
+            check_adduct_mismatch(&raw, None),
+            Err(ComposerRowError::AdductMismatch { .. })
+        ));
+        raw.adduct = "";
+        assert!(check_adduct_mismatch(&raw, None).is_ok());
+        assert!(matches!(
+            ComposerRow::from_raw(&raw, &ComposerReadOptions::default()),
+            Err(ComposerRowError::AdductMismatch { .. })
+        ));
     }
 
     fn assert_assignment_ion(
