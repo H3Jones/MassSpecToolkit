@@ -200,9 +200,9 @@ impl Formula {
         let (mut c, mut h, mut n, mut halogen_count) = (0, 0, 0, 0);
         for ac in &self.atom_counts {
             match ac.atom.symbol() {
-                "C" => c = ac.count,
-                "H" => h = ac.count,
-                "N" => n = ac.count,
+                "C" => c += ac.count,
+                "H" => h += ac.count,
+                "N" => n += ac.count,
                 "F" | "Cl" | "Br" | "I" => halogen_count += ac.count,
                 _ => {}
             }
@@ -413,6 +413,9 @@ mod tests {
         // Multiple halogens
         let formula = Formula::parse("C6H12F2Cl2").unwrap();
         assert_eq!(formula.dbe(), -1.0);
+        // Isotopes of the same element are separate atom counts and must all count.
+        let formula = Formula::parse("C23 13C1 H38").unwrap();
+        assert_eq!(formula.dbe(), 6.0);
     }
 
     #[test]
