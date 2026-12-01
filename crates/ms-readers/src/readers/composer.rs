@@ -348,21 +348,22 @@ impl ComposerRow {
 
         let assignment: Assignment = build_assignment(neutral, adduct, polarity)?;
 
+        // Check m/z before DBE: m/z rejects the wrong polarity, so a polarity
+        // inference failure reports the DBE of the correct polarity.
+        let calculated = assignment.ion().mass_to_charge();
+        if (calculated - assigned_mz).abs() > mz_check_tolerance_mz {
+            return Err(ComposerRowError::AssignedMzMismatch {
+                file: assigned_mz,
+                calculated,
+            });
+        }
+
         let calculated_dbe = assignment.ion().formula().dbe();
         // Ion DBEs are multiples of 0.5, which f64 represents exactly.
         if calculated_dbe != file_dbe {
             return Err(ComposerRowError::DbeMismatch {
                 file: file_dbe,
                 calculated: calculated_dbe,
-            });
-        }
-
-        //validate our assignment against the assigned m/z
-        let calculated = assignment.ion().mass_to_charge();
-        if (calculated - assigned_mz).abs() > mz_check_tolerance_mz {
-            return Err(ComposerRowError::AssignedMzMismatch {
-                file: assigned_mz,
-                calculated,
             });
         }
 
@@ -732,7 +733,9 @@ fn row_with_polarity(
 }
 
 /// Returns the polarity and row when exactly one polarity fits, `None` when
-/// both fit, and the positive-polarity error when neither does.
+/// both fit, and an error when neither does. That error comes from the
+/// polarity whose m/z fits, if any, so a DBE mismatch is not hidden behind the
+/// wrong polarity's m/z.
 fn infer_row_polarity(
     raw: &RawComposerRow<'_>,
     tolerance: f64,
@@ -744,7 +747,8 @@ fn infer_row_polarity(
         (Ok(row), Err(_)) => Ok(Some((Polarity::Positive, row))),
         (Err(_), Ok(row)) => Ok(Some((Polarity::Negative, row))),
         (Ok(_), Ok(_)) => Ok(None),
-        (Err(error), Err(_)) => Err(error),
+        (Err(ComposerRowError::AssignedMzMismatch { .. }), Err(negative)) => Err(negative),
+        (Err(positive), Err(_)) => Err(positive),
     }
 }
 
@@ -1453,6 +1457,25 @@ mod tests {
             ),
             Err(ComposerReadError::Row {
                 source: ComposerRowError::DbeMismatch { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn inferred_polarity_dbe_errors_report_the_polarity_that_fits_the_mz() {
+        let row = csv_row(1, "C6 H6 O6 [H]", Polarity::Negative).replace(",4.5\n", ",5.5\n");
+        assert!(matches!(
+            read_csv(
+                &format!("{HEADER}{row}"),
+                PolarityMode::Infer,
+                DEFAULT_MZ_CHECK_TOLERANCE_MZ
+            ),
+            Err(ComposerReadError::Row {
+                source: ComposerRowError::DbeMismatch {
+                    file: 5.5,
+                    calculated: 4.5
+                },
                 ..
             })
         ));
