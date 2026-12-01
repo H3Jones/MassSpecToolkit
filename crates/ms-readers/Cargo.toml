@@ -11,3 +11,6 @@ thiserror = "2.0.21"
 default = ["txt", "composer"]
 txt = []
 composer = []
+
+[dev-dependencies]
+insta = "1.49.0"

@@ -16,9 +16,12 @@
 //! for `[M-H]-`, and a radical's assigned m/z differs by two electron masses.
 //! Either way every row is checked against the polarity, and a row that only
 //! fits the other polarity is reported as [`ComposerRowError::PolarityMismatch`].
+//!
+//! [`read`] and [`read_with_report`] take a [`ComposerReadPolicy`]; the default
+//! is strict. Use [`read_with_report`] to track rejected rows.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{BufRead, BufReader, Read},
 };
 
@@ -84,6 +87,121 @@ impl ComposerReadOptions {
     }
 }
 
+/// Row error categories that can be counted or explicitly skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ComposerRowErrorKind {
+    ColumnCount,
+    InvalidNumber,
+    InvalidFormula,
+    AdductMismatch,
+    InvalidAdduct,
+    AssignedMzMismatch,
+    DbeMismatch,
+    PolarityMismatch,
+    ConflictingPeakData,
+}
+
+/// What to discard when a row error is skipped. Neither rewrites the formula
+/// or bypasses a validation check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerSkipAction {
+    /// Discard the CSV row: its measurements and its candidate. Other
+    /// candidates for the same peak survive; a peak with none left is absent.
+    DropRow,
+    /// Keep the peak's measurements, discard only this candidate. A peak with
+    /// no candidates left stays in the run, unassigned. Requires `Peak #`,
+    /// `Peak m/z` and `Intensity` to parse; otherwise the error is unhandled.
+    /// For [`ComposerRowErrorKind::ConflictingPeakData`] the peak is already
+    /// present, so this is the same as [`DropRow`](Self::DropRow).
+    DropAssignment,
+}
+
+/// Opt-in corrections for known export problems. None are implemented yet.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ComposerRepair {}
+
+/// How row errors are handled. The default is strict: no skips, no repairs,
+/// and the read stops at the first row error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerReadPolicy {
+    /// Error categories to skip, and what to discard for each.
+    pub skip: BTreeMap<ComposerRowErrorKind, ComposerSkipAction>,
+    pub repairs: Vec<ComposerRepair>,
+    /// Stop at the first row error that is neither skipped nor repaired. If
+    /// false, such rows are dropped and reading continues so every problem is
+    /// reported, but the read still fails with the first of them.
+    pub stop_for_problems: bool,
+}
+
+impl Default for ComposerReadPolicy {
+    fn default() -> Self {
+        Self {
+            skip: BTreeMap::new(),
+            repairs: Vec::new(),
+            stop_for_problems: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerRowDiagnostic {
+    /// Physical, one-based line number in the input.
+    pub line: usize,
+    pub kind: ComposerRowErrorKind,
+    pub message: String,
+    /// `None` if the policy did not handle the error.
+    pub skipped: Option<ComposerSkipAction>,
+}
+
+/// Counts are CSV rows, not unique peaks or candidate formulas.
+///
+/// Only the first error per rejected row is reported, plus a measurement
+/// conflict if the row's peak is kept after dropping its assignment. Buffered
+/// rows count as read but are not accepted until polarity is resolved.
+/// Diagnostics are in line order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerReadReport {
+    pub rows_read: usize,
+    /// Rows whose assignment was added to the run.
+    pub rows_accepted: usize,
+    pub diagnostics: Vec<ComposerRowDiagnostic>,
+}
+
+impl ComposerReadReport {
+    /// Row errors skipped by the policy, with either action.
+    pub fn skipped_rows(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|row| row.skipped.is_some())
+            .count()
+    }
+
+    /// Includes skipped and unhandled errors.
+    pub fn error_counts(&self) -> BTreeMap<ComposerRowErrorKind, usize> {
+        let mut counts = BTreeMap::new();
+        for row in &self.diagnostics {
+            *counts.entry(row.kind).or_default() += 1;
+        }
+        counts
+    }
+}
+
+#[derive(Debug)]
+pub struct ComposerReadResult {
+    pub run: Run,
+    pub report: ComposerReadReport,
+}
+
+/// A fatal read error together with all diagnostics collected before stopping.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct ComposerReadFailure {
+    #[source]
+    pub error: ComposerReadError,
+    pub report: ComposerReadReport,
+}
+
 /// Column positions resolved from the header line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ComposerColumns {
@@ -140,6 +258,32 @@ pub struct RawComposerRow<'a> {
 }
 
 impl<'a> RawComposerRow<'a> {
+    /// Parses the peak's `Peak #`, `Peak m/z` and `Intensity`.
+    fn peak(&self) -> Result<(u64, f64, f64), ComposerRowError> {
+        let peak_id = self
+            .peak_id
+            .parse::<u64>()
+            .map_err(|_| ComposerRowError::InvalidNumber {
+                column: "Peak #",
+                value: self.peak_id.to_string(),
+            })?;
+        let mz = self
+            .mz
+            .parse::<f64>()
+            .map_err(|_| ComposerRowError::InvalidNumber {
+                column: "Peak m/z",
+                value: self.mz.to_string(),
+            })?;
+        let intensity =
+            self.intensity
+                .parse::<f64>()
+                .map_err(|_| ComposerRowError::InvalidNumber {
+                    column: "Intensity",
+                    value: self.intensity.to_string(),
+                })?;
+        Ok((peak_id, mz, intensity))
+    }
+
     fn split(line: &'a str, columns: &ComposerColumns) -> Result<Self, ComposerRowError> {
         let fields: Vec<&str> = line.split(',').map(str::trim).collect();
         if fields.len() != columns.column_count {
@@ -178,29 +322,7 @@ impl ComposerRow {
         polarity: Polarity,
         mz_check_tolerance_mz: f64,
     ) -> Result<Self, ComposerRowError> {
-        let peak_id = raw
-            .peak_id
-            .parse::<u64>()
-            .map_err(|_| ComposerRowError::InvalidNumber {
-                column: "Peak #",
-                value: raw.peak_id.to_string(),
-            })?;
-
-        let mz = raw
-            .mz
-            .parse::<f64>()
-            .map_err(|_| ComposerRowError::InvalidNumber {
-                column: "Peak m/z",
-                value: raw.mz.to_string(),
-            })?;
-
-        let intensity =
-            raw.intensity
-                .parse::<f64>()
-                .map_err(|_| ComposerRowError::InvalidNumber {
-                    column: "Intensity",
-                    value: raw.intensity.to_string(),
-                })?;
+        let (peak_id, mz, intensity) = raw.peak()?;
 
         let assigned_mz =
             raw.assigned_mz
@@ -317,7 +439,65 @@ fn build_assignment(
 /// exactly on measured m/z and intensity. Peaks follow first-occurrence order;
 /// candidates retain file order. The polarity used (known or inferred) is
 /// carried by each assignment's ion charge.
-pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, ComposerReadError> {
+///
+/// Shorthand for [`read_with_report`] that discards the report.
+pub fn read<R: Read>(
+    input: R,
+    options: &ComposerReadOptions,
+    policy: &ComposerReadPolicy,
+) -> Result<Run, ComposerReadError> {
+    read_with_report(input, options, policy)
+        .map(|result| result.run)
+        .map_err(|failure| failure.error)
+}
+
+/// Reads with a report of every row error, on both success and failure.
+///
+/// Header, I/O, unresolved polarity, and run-level validation errors are
+/// always fatal. Rows failing formula or polarity validation do not decide
+/// inferred polarity; duplicate measurement checks happen after polarity
+/// resolution. If every row is dropped, a valid header yields an empty run.
+///
+/// ```
+/// use std::collections::BTreeMap;
+///
+/// use ms_readers::readers::composer::{
+///     read_with_report, ComposerReadOptions, ComposerReadPolicy, ComposerRowErrorKind,
+///     ComposerSkipAction,
+/// };
+///
+/// let policy = ComposerReadPolicy {
+///     skip: BTreeMap::from([(
+///         ComposerRowErrorKind::InvalidFormula,
+///         ComposerSkipAction::DropAssignment,
+///     )]),
+///     ..ComposerReadPolicy::default()
+/// };
+/// let csv = "Peak #,Peak m/z,Intensity,Assigned m/z,Formula,Adduct,DBE\n";
+/// let result = read_with_report(csv.as_bytes(), &ComposerReadOptions::default(), &policy)?;
+/// assert_eq!(result.report.skipped_rows(), 0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn read_with_report<R: Read>(
+    input: R,
+    options: &ComposerReadOptions,
+    policy: &ComposerReadPolicy,
+) -> Result<ComposerReadResult, Box<ComposerReadFailure>> {
+    let mut report = ComposerReadReport::default();
+    let result = read_reported(input, options, policy, &mut report);
+    report.diagnostics.sort_by_key(|row| row.line);
+    match result {
+        Ok(run) => Ok(ComposerReadResult { run, report }),
+        Err(error) => Err(Box::new(ComposerReadFailure { error, report })),
+    }
+}
+
+fn read_reported<R: Read>(
+    input: R,
+    options: &ComposerReadOptions,
+    policy: &ComposerReadPolicy,
+    report: &mut ComposerReadReport,
+) -> Result<Run, ComposerReadError> {
     let mut lines = BufReader::new(input).lines();
     let header = lines.next().ok_or(ComposerReadError::MissingHeader)??;
     let columns = ComposerColumns::from_header(header.trim_start_matches('\u{feff}'))?;
@@ -327,77 +507,71 @@ pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, Com
         PolarityMode::Known(polarity) => Some(polarity),
         PolarityMode::Infer => None,
     };
-    // Rows that fit both polarities, held until a decisive row is found.
-    let mut pending: Vec<(usize, String)> = Vec::new();
+    // Rows held until a decisive row is found: rows that fit both polarities,
+    // and rows that fit neither after the first held row, so peaks kept by
+    // DropAssignment stay in file order.
+    let mut pending: Vec<(usize, String, Option<ComposerRowError>)> = Vec::new();
+    // Held rows were split successfully before buffering.
+    fn split<'a>(text: &'a str, columns: &ComposerColumns) -> RawComposerRow<'a> {
+        RawComposerRow::split(text, columns).expect("split before buffering")
+    }
 
-    let mut peak_id = Vec::new();
-    let mut peaks = PeakColumns::default();
-    let mut peak_rows: HashMap<u64, usize> = HashMap::new();
-    let mut candidates: Vec<Vec<Assignment>> = Vec::new();
-    let mut push = |row: ComposerRow| -> Result<(), ComposerRowError> {
-        if let Some(&index) = peak_rows.get(&row.peak_id) {
-            for (column, expected, found) in [
-                ("Peak m/z", peaks.mz[index], row.mz),
-                ("Intensity", peaks.intensity[index], row.intensity),
-            ] {
-                if expected != found {
-                    return Err(ComposerRowError::ConflictingPeakData {
-                        peak_id: row.peak_id,
-                        column,
-                        expected,
-                        found,
-                    });
-                }
-            }
-            candidates[index].push(row.assignment);
-        } else {
-            peak_rows.insert(row.peak_id, peak_id.len());
-            peak_id.push(row.peak_id);
-            peaks.mz.push(row.mz);
-            peaks.intensity.push(row.intensity);
-            candidates.push(vec![row.assignment]);
-        }
-        Ok(())
+    let mut rows = RowSink {
+        policy,
+        report,
+        table: PeakTable::default(),
+        first_unhandled: None,
     };
-    let row_error = |line: usize| move |source| ComposerReadError::Row { line, source };
-
     for (index, line) in lines.enumerate() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
+        rows.report.rows_read += 1;
         let line_number = index + 2;
-        let raw = RawComposerRow::split(&line, &columns).map_err(row_error(line_number))?;
+        let raw = match RawComposerRow::split(&line, &columns) {
+            Ok(raw) => raw,
+            Err(error) => {
+                rows.reject(line_number, None, error)?;
+                continue;
+            }
+        };
 
         if let Some(polarity) = polarity {
-            push(row_with_polarity(&raw, polarity, tolerance).map_err(row_error(line_number))?)
-                .map_err(row_error(line_number))?;
+            let row = row_with_polarity(&raw, polarity, tolerance);
+            rows.accept(line_number, &raw, row)?;
             continue;
         }
-        match infer_row_polarity(&raw, tolerance).map_err(row_error(line_number))? {
-            Some((inferred, row)) => {
+        match infer_row_polarity(&raw, tolerance) {
+            Ok(Some((inferred, row))) => {
                 polarity = Some(inferred);
-                for (pending_line, pending_text) in pending.drain(..) {
-                    let pending_raw = RawComposerRow::split(&pending_text, &columns)
-                        .map_err(row_error(pending_line))?;
-                    push(
-                        row_with_polarity(&pending_raw, inferred, tolerance)
-                            .map_err(row_error(pending_line))?,
-                    )
-                    .map_err(row_error(pending_line))?;
+                for (pending_line, text, _) in pending.drain(..) {
+                    let raw = split(&text, &columns);
+                    let row = row_with_polarity(&raw, inferred, tolerance);
+                    rows.accept(pending_line, &raw, row)?;
                 }
-                push(row).map_err(row_error(line_number))?;
+                rows.accept(line_number, &raw, Ok(row))?;
             }
-            None => pending.push((line_number, line)),
+            Ok(None) => pending.push((line_number, line, None)),
+            Err(error) if pending.is_empty() => rows.reject(line_number, Some(&raw), error)?,
+            Err(error) => pending.push((line_number, line, Some(error))),
         }
     }
     if !pending.is_empty() {
+        // Report held errors; the file fails on ambiguity regardless.
+        for (line, text, error) in pending {
+            if let Some(error) = error
+                && rows
+                    .reject(line, Some(&split(&text, &columns)), error)
+                    .is_err()
+            {
+                break;
+            }
+        }
         return Err(ComposerReadError::AmbiguousPolarity);
     }
-
-    let mut assignments = PeakAssignments::new();
-    for peak_candidates in candidates {
-        assignments.push_peak(peak_candidates);
+    if let Some(error) = rows.first_unhandled {
+        return Err(error);
     }
 
     let source = SourceInfo {
@@ -406,7 +580,128 @@ pub fn read<R: Read>(input: R, options: &ComposerReadOptions) -> Result<Run, Com
         reader_format: "composer".to_owned(),
         rt_unit: None,
     };
-    Ok(Run::flat(source, peak_id, peaks)?.with_assignments(assignments)?)
+    rows.table.into_run(source)
+}
+
+/// Peaks and their candidates, grouped by source `Peak #`.
+#[derive(Default)]
+struct PeakTable {
+    peak_id: Vec<u64>,
+    peaks: PeakColumns,
+    rows: HashMap<u64, usize>,
+    candidates: Vec<Vec<Assignment>>,
+}
+
+impl PeakTable {
+    /// Returns the peak's row, adding it if new. A repeated `Peak #` must have
+    /// exactly the same measurements.
+    fn peak(&mut self, id: u64, mz: f64, intensity: f64) -> Result<usize, ComposerRowError> {
+        if let Some(&index) = self.rows.get(&id) {
+            for (column, expected, found) in [
+                ("Peak m/z", self.peaks.mz[index], mz),
+                ("Intensity", self.peaks.intensity[index], intensity),
+            ] {
+                if expected != found {
+                    return Err(ComposerRowError::ConflictingPeakData {
+                        peak_id: id,
+                        column,
+                        expected,
+                        found,
+                    });
+                }
+            }
+            return Ok(index);
+        }
+        let index = self.peak_id.len();
+        self.rows.insert(id, index);
+        self.peak_id.push(id);
+        self.peaks.mz.push(mz);
+        self.peaks.intensity.push(intensity);
+        self.candidates.push(Vec::new());
+        Ok(index)
+    }
+
+    fn push(&mut self, row: ComposerRow) -> Result<(), ComposerRowError> {
+        let index = self.peak(row.peak_id, row.mz, row.intensity)?;
+        self.candidates[index].push(row.assignment);
+        Ok(())
+    }
+
+    fn into_run(self, source: SourceInfo) -> Result<Run, ComposerReadError> {
+        let mut assignments = PeakAssignments::new();
+        for peak_candidates in self.candidates {
+            assignments.push_peak(peak_candidates);
+        }
+        Ok(Run::flat(source, self.peak_id, self.peaks)?.with_assignments(assignments)?)
+    }
+}
+
+/// Adds rows to the table, applying the policy to row errors.
+struct RowSink<'a> {
+    policy: &'a ComposerReadPolicy,
+    report: &'a mut ComposerReadReport,
+    table: PeakTable,
+    first_unhandled: Option<ComposerReadError>,
+}
+
+impl RowSink<'_> {
+    fn accept(
+        &mut self,
+        line: usize,
+        raw: &RawComposerRow<'_>,
+        row: Result<ComposerRow, ComposerRowError>,
+    ) -> Result<(), ComposerReadError> {
+        match row.and_then(|row| self.table.push(row)) {
+            Ok(()) => {
+                self.report.rows_accepted += 1;
+                Ok(())
+            }
+            Err(error) => self.reject(line, Some(raw), error),
+        }
+    }
+
+    /// Records the error and applies its skip action. Unhandled errors stop
+    /// the read, or are kept for the end if `stop_for_problems` is false.
+    fn reject(
+        &mut self,
+        line: usize,
+        raw: Option<&RawComposerRow<'_>>,
+        error: ComposerRowError,
+    ) -> Result<(), ComposerReadError> {
+        let kind = error.kind();
+        let mut skipped = self.policy.skip.get(&kind).copied();
+        let mut keep_peak = None;
+        if skipped == Some(ComposerSkipAction::DropAssignment)
+            && kind != ComposerRowErrorKind::ConflictingPeakData
+        {
+            match raw.map(RawComposerRow::peak) {
+                Some(Ok(peak)) => keep_peak = Some(peak),
+                _ => skipped = None,
+            }
+        }
+        self.report.diagnostics.push(ComposerRowDiagnostic {
+            line,
+            kind,
+            message: error.to_string(),
+            skipped,
+        });
+
+        if skipped.is_none() {
+            let error = ComposerReadError::Row {
+                line,
+                source: error,
+            };
+            if self.policy.stop_for_problems {
+                return Err(error);
+            }
+            self.first_unhandled.get_or_insert(error);
+        } else if let Some((id, mz, intensity)) = keep_peak
+            && let Err(conflict) = self.table.peak(id, mz, intensity)
+        {
+            return self.reject(line, None, conflict);
+        }
+        Ok(())
+    }
 }
 
 fn opposite(polarity: Polarity) -> Polarity {
@@ -505,11 +800,288 @@ pub enum ComposerRowError {
     PolarityMismatch { expected: Polarity, found: Polarity },
 }
 
+impl ComposerRowError {
+    pub fn kind(&self) -> ComposerRowErrorKind {
+        match self {
+            Self::ColumnCount { .. } => ComposerRowErrorKind::ColumnCount,
+            Self::InvalidNumber { .. } => ComposerRowErrorKind::InvalidNumber,
+            Self::Formula(_) => ComposerRowErrorKind::InvalidFormula,
+            Self::AdductMismatch { .. } => ComposerRowErrorKind::AdductMismatch,
+            Self::Adduct(_) => ComposerRowErrorKind::InvalidAdduct,
+            Self::AssignedMzMismatch { .. } => ComposerRowErrorKind::AssignedMzMismatch,
+            Self::DbeMismatch { .. } => ComposerRowErrorKind::DbeMismatch,
+            Self::PolarityMismatch { .. } => ComposerRowErrorKind::PolarityMismatch,
+            Self::ConflictingPeakData { .. } => ComposerRowErrorKind::ConflictingPeakData,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ms_core::ion::Ion;
 
     use super::*;
+    use ComposerSkipAction::{DropAssignment, DropRow};
+
+    fn invalid_formula_row(peak_id: u64) -> String {
+        csv_row(peak_id, "C6 H6 O6 [H]", Polarity::Positive).replace("C6 H6 O6 [H]", "? [H]")
+    }
+
+    fn skipping(
+        skip: impl IntoIterator<Item = (ComposerRowErrorKind, ComposerSkipAction)>,
+    ) -> ComposerReadPolicy {
+        ComposerReadPolicy {
+            skip: skip.into_iter().collect(),
+            ..ComposerReadPolicy::default()
+        }
+    }
+
+    /// Renders a read for snapshots: the error or peaks (`id×candidates`) and
+    /// polarity, the row counts, then each diagnostic and how it was handled.
+    fn summary(result: &Result<ComposerReadResult, Box<ComposerReadFailure>>) -> String {
+        let mut lines = Vec::new();
+        let report = match result {
+            Ok(ComposerReadResult { run, report }) => {
+                let assignments = run.assignments().unwrap();
+                let peaks: Vec<_> = run
+                    .peak_ids()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(row, id)| format!("{id}×{}", assignments.candidates(row).unwrap().len()))
+                    .collect();
+                lines.push(match peaks.is_empty() {
+                    true => "peaks: none".to_string(),
+                    false => format!("peaks: {}", peaks.join(" ")),
+                });
+                let mut polarities: Vec<_> = (0..assignments.len())
+                    .flat_map(|row| assignments.candidates(row).unwrap())
+                    .map(|assignment| match assignment.ion().charge() {
+                        Charge::Positive(_) => "Positive",
+                        Charge::Negative(_) => "Negative",
+                        Charge::Neutral => "Neutral",
+                    })
+                    .collect();
+                polarities.dedup();
+                if !polarities.is_empty() {
+                    lines.push(format!("polarity: {}", polarities.join(", ")));
+                }
+                report
+            }
+            Err(failure) => {
+                lines.push(match &failure.error {
+                    ComposerReadError::Row { line, source } => {
+                        format!("error: line {line}: {:?}", source.kind())
+                    }
+                    error => format!("error: {error:?}"),
+                });
+                &failure.report
+            }
+        };
+        lines.push(format!(
+            "rows: read {}, accepted {}",
+            report.rows_read, report.rows_accepted
+        ));
+        for row in &report.diagnostics {
+            let handling = row
+                .skipped
+                .map_or("unhandled".to_string(), |action| format!("{action:?}"));
+            lines.push(format!("line {}: {:?}, {handling}", row.line, row.kind));
+        }
+        lines.join("\n")
+    }
+
+    fn read_policy(
+        csv: &str,
+        options: &ComposerReadOptions,
+        policy: &ComposerReadPolicy,
+    ) -> String {
+        summary(&read_with_report(csv.as_bytes(), options, policy))
+    }
+
+    #[test]
+    fn strict_reporting_stops_at_the_first_row_error() {
+        let csv = format!(
+            "{HEADER}{}{}",
+            invalid_formula_row(7),
+            csv_row(8, "C6 H6 O6 [H]", Polarity::Positive),
+        );
+        let options = ComposerReadOptions::default();
+        insta::assert_snapshot!(read_policy(&csv, &options, &ComposerReadPolicy::default()), @r"
+        error: line 2: InvalidFormula
+        rows: read 1, accepted 0
+        line 2: InvalidFormula, unhandled
+        ");
+    }
+
+    #[test]
+    fn skipping_invalid_formulas_preserves_valid_candidates_for_the_same_peak() {
+        let csv = format!(
+            "{HEADER}{}\n{}{}{}",
+            invalid_formula_row(7),
+            csv_row(7, "C6 H6 O6 [H]", Polarity::Positive),
+            csv_row(7, "C7 H8 O2", Polarity::Positive),
+            invalid_formula_row(7),
+        );
+        let policy = skipping([(ComposerRowErrorKind::InvalidFormula, DropRow)]);
+        insta::assert_snapshot!(read_policy(&csv, &ComposerReadOptions::default(), &policy), @r"
+        peaks: 7×2
+        polarity: Positive
+        rows: read 4, accepted 2
+        line 2: InvalidFormula, DropRow
+        line 6: InvalidFormula, DropRow
+        ");
+    }
+
+    #[test]
+    fn unselected_errors_are_fatal_and_preserve_earlier_diagnostics() {
+        let valid = csv_row(7, "C6 H6 O6 [H]", Polarity::Positive);
+        let invalid_dbe = valid.replace(",3.5\n", ",9.0\n");
+        let csv = format!(
+            "{HEADER}{}{valid}{invalid_dbe}{valid}",
+            invalid_formula_row(7)
+        );
+        let options = ComposerReadOptions::default();
+        let mut policy = skipping([(ComposerRowErrorKind::InvalidFormula, DropRow)]);
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @r"
+        error: line 4: DbeMismatch
+        rows: read 3, accepted 1
+        line 2: InvalidFormula, DropRow
+        line 4: DbeMismatch, unhandled
+        ");
+
+        policy
+            .skip
+            .insert(ComposerRowErrorKind::DbeMismatch, DropRow);
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @r"
+        peaks: 7×2
+        polarity: Positive
+        rows: read 4, accepted 2
+        line 2: InvalidFormula, DropRow
+        line 4: DbeMismatch, DropRow
+        ");
+    }
+
+    #[test]
+    fn recovery_handles_buffered_duplicates_and_orders_diagnostics_by_line() {
+        let radical = csv_row(7, "C7 H8 O2", Polarity::Negative);
+        let conflict = radical.replacen(",1,1,", ",2,1,", 1);
+        let csv = format!(
+            "{HEADER}{radical}{conflict}{}{}",
+            invalid_formula_row(8),
+            csv_row(9, "C6 H6 O6 [H]", Polarity::Negative),
+        );
+        let options = ComposerReadOptions {
+            mz_check_tolerance_mz: 0.01,
+            ..ComposerReadOptions::default()
+        };
+        let policy = skipping([
+            (ComposerRowErrorKind::InvalidFormula, DropRow),
+            (ComposerRowErrorKind::ConflictingPeakData, DropRow),
+        ]);
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @r"
+        peaks: 7×1 9×1
+        polarity: Negative
+        rows: read 4, accepted 2
+        line 3: ConflictingPeakData, DropRow
+        line 4: InvalidFormula, DropRow
+        ");
+    }
+
+    #[test]
+    fn recovery_can_return_an_empty_run_but_does_not_hide_file_errors() {
+        let policy = skipping([(ComposerRowErrorKind::InvalidFormula, DropRow)]);
+        let options = ComposerReadOptions::default();
+        let csv = format!("{HEADER}{}", invalid_formula_row(7));
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @r"
+        peaks: none
+        rows: read 1, accepted 0
+        line 2: InvalidFormula, DropRow
+        ");
+
+        insta::assert_snapshot!(read_policy("Formula\n", &options, &policy), @r#"
+        error: MissingColumn("Peak #")
+        rows: read 0, accepted 0
+        "#);
+
+        let options = ComposerReadOptions {
+            mz_check_tolerance_mz: 0.01,
+            ..ComposerReadOptions::default()
+        };
+        let csv = format!(
+            "{HEADER}{}{}",
+            csv_row(7, "C7 H8 O2", Polarity::Negative),
+            invalid_formula_row(8)
+        );
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @r"
+        error: AmbiguousPolarity
+        rows: read 2, accepted 0
+        line 3: InvalidFormula, DropRow
+        ");
+    }
+
+    #[test]
+    fn dropping_assignments_keeps_unassigned_peaks_in_file_order() {
+        let options = ComposerReadOptions {
+            mz_check_tolerance_mz: 0.01,
+            ..ComposerReadOptions::default()
+        };
+        // Peak 7 is held for polarity, so peak 8 must wait too to stay second.
+        let valid = csv_row(9, "C6 H6 O6 [H]", Polarity::Negative);
+        let (fields, _) = valid.trim_end().rsplit_once(',').unwrap();
+        let bad_dbe = format!("{},9.0\n", fields.replacen("9,", "10,", 1));
+        let csv = format!(
+            "{HEADER}{}{}{valid}{bad_dbe}",
+            csv_row(7, "C7 H8 O2", Polarity::Negative),
+            invalid_formula_row(8),
+        );
+        let policy = skipping([
+            (ComposerRowErrorKind::InvalidFormula, DropAssignment),
+            (ComposerRowErrorKind::DbeMismatch, DropAssignment),
+        ]);
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @r"
+        peaks: 7×1 8×0 9×1 10×0
+        polarity: Negative
+        rows: read 4, accepted 2
+        line 3: InvalidFormula, DropAssignment
+        line 5: DbeMismatch, DropAssignment
+        ");
+    }
+
+    #[test]
+    fn dropping_an_assignment_needs_readable_peak_values() {
+        let valid = csv_row(7, "C6 H6 O6 [H]", Polarity::Positive);
+        let bad_intensity = valid.replacen(",1,1,", ",1,x,", 1);
+        let csv = format!("{HEADER}{bad_intensity}");
+        let policy = skipping([(ComposerRowErrorKind::InvalidNumber, DropAssignment)]);
+        insta::assert_snapshot!(read_policy(&csv, &ComposerReadOptions::default(), &policy), @r"
+        error: line 2: InvalidNumber
+        rows: read 1, accepted 0
+        line 2: InvalidNumber, unhandled
+        ");
+    }
+
+    #[test]
+    fn continuing_past_problems_reports_all_but_still_fails() {
+        let valid = csv_row(9, "C6 H6 O6 [H]", Polarity::Positive);
+        let bad_dbe = valid.replace(",3.5\n", ",9.0\n");
+        let csv = format!(
+            "{HEADER}{}{bad_dbe}{valid}{}",
+            invalid_formula_row(7),
+            invalid_formula_row(8),
+        );
+        let policy = ComposerReadPolicy {
+            stop_for_problems: false,
+            ..skipping([(ComposerRowErrorKind::InvalidFormula, DropRow)])
+        };
+        insta::assert_snapshot!(read_policy(&csv, &ComposerReadOptions::default(), &policy), @r"
+        error: line 3: DbeMismatch
+        rows: read 4, accepted 1
+        line 2: InvalidFormula, DropRow
+        line 3: DbeMismatch, unhandled
+        line 5: InvalidFormula, DropRow
+        ");
+    }
 
     #[test]
     fn reads_inline_rows() {
@@ -521,6 +1093,7 @@ mod tests {
         let run = read(
             std::io::Cursor::new(csv),
             &ComposerReadOptions::new("inline", Polarity::Positive),
+            &ComposerReadPolicy::default(),
         )
         .unwrap();
         assert_eq!(run.peak_count(), 2);
@@ -747,7 +1320,11 @@ mod tests {
     ) -> Result<Run, ComposerReadError> {
         let mut options = ComposerReadOptions::new("inline", polarity);
         options.mz_check_tolerance_mz = tolerance;
-        read(std::io::Cursor::new(csv), &options)
+        read(
+            std::io::Cursor::new(csv),
+            &options,
+            &ComposerReadPolicy::default(),
+        )
     }
 
     fn charges(run: &Run) -> Vec<Charge> {
