@@ -8,7 +8,10 @@
 //!
 //! Derived columns (Class, atom counts, ppm/mDa error) are ignored; they are
 //! recalculated from the formula. The DBE column (the ion's DBE) is checked on
-//! every row.
+//! every row against [`Formula::dbe`], which uses element valences. Some
+//! exports count Na as trivalent; see [`ComposerRepair::TrivalentSodiumDbe`].
+//! Some exports give labelled isotopes such as `17O` an approximate mass; see
+//! [`ComposerRepair::CorrectIsotopeMasses`].
 //!
 //! Polarity is not recorded in the file. The caller either supplies it
 //! ([`PolarityMode::Known`]) or lets the reader infer it ([`PolarityMode::Infer`]):
@@ -27,7 +30,7 @@ use std::{
 
 use ms_core::{
     assignment::{Adduct, AdductError, AdductTerm, AdductTermSign, Assignment},
-    formula::Formula,
+    formula::{Formula, UnknownValenceError},
     ion::Charge,
     parser::FormulaParseError,
     run::{PeakAssignments, PeakColumns, Polarity, Run, RunError, SourceInfo},
@@ -35,6 +38,10 @@ use ms_core::{
 
 // 1e-6 seems reasonable however have seen some rounding differences
 const DEFAULT_MZ_CHECK_TOLERANCE_MZ: f64 = 2e-6;
+
+/// m/z tolerance for [`ComposerRepair::CorrectIsotopeMasses`]. Covers the
+/// observed approximations (17O +0.0009, 18O −0.0025, 2H +0.0029, 33S −0.0040).
+pub const ISOTOPE_MZ_CHECK_TOLERANCE_MZ: f64 = 0.005;
 
 /// How the ion polarity is determined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +104,7 @@ pub enum ComposerRowErrorKind {
     InvalidAdduct,
     AssignedMzMismatch,
     DbeMismatch,
+    UnknownValence,
     PolarityMismatch,
     ConflictingPeakData,
 }
@@ -116,10 +124,23 @@ pub enum ComposerSkipAction {
     DropAssignment,
 }
 
-/// Opt-in corrections for known export problems. None are implemented yet.
+/// Opt-in acceptance of known export conventions that fail a strict check.
+/// A repair never changes the assignment; rows that need one are counted in
+/// [`ComposerReadReport::repaired`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ComposerRepair {}
+pub enum ComposerRepair {
+    /// Accept a DBE column that counts each Na as trivalent (+½) rather than
+    /// monovalent (−½), i.e. exactly one higher per Na than the calculated
+    /// ion DBE.
+    TrivalentSodiumDbe,
+    /// Accept an Assigned m/z within [`ISOTOPE_MZ_CHECK_TOLERANCE_MZ`] when the
+    /// formula has a labelled isotope other than carbon (e.g. `17O`, `18O`,
+    /// `2H`, `33S`). Some exports give these an approximate mass (the main
+    /// isotope plus the 13C−12C spacing per extra neutron); the assignment
+    /// keeps exact masses.
+    CorrectIsotopeMasses,
+}
 
 /// How row errors are handled. The default is strict: no skips, no repairs,
 /// and the read stops at the first row error.
@@ -165,6 +186,8 @@ pub struct ComposerReadReport {
     pub rows_read: usize,
     /// Rows whose assignment was added to the run.
     pub rows_accepted: usize,
+    /// Accepted rows that needed each repair.
+    pub repaired: BTreeMap<ComposerRepair, usize>,
     pub diagnostics: Vec<ComposerRowDiagnostic>,
 }
 
@@ -311,17 +334,53 @@ pub struct ComposerRow {
     pub mz: f64,
     pub intensity: f64,
     pub assignment: Assignment,
+    /// Repairs the row needed to pass its checks.
+    pub repairs: Vec<ComposerRepair>,
 }
 
 impl ComposerRow {
     /// Validates numbers, normalizes the formula, builds the ion and adduct for
-    /// `polarity`, and cross-checks the ion against `raw.dbe` and
-    /// `raw.assigned_mz`.
+    /// `polarity`, and cross-checks the ion against `raw.assigned_mz` and
+    /// `raw.dbe`. Strict: use [`Self::from_raw_with_repairs`] to accept known
+    /// export conventions.
     pub fn from_raw(
         raw: &RawComposerRow<'_>,
         polarity: Polarity,
         mz_check_tolerance_mz: f64,
     ) -> Result<Self, ComposerRowError> {
+        Self::from_raw_with_repairs(raw, polarity, mz_check_tolerance_mz, &[])
+    }
+
+    /// [`Self::from_raw`], but a failed cross-check is passed to the fix for
+    /// its error; the row is accepted if an opted-in repair explains it.
+    pub fn from_raw_with_repairs(
+        raw: &RawComposerRow<'_>,
+        polarity: Polarity,
+        mz_check_tolerance_mz: f64,
+        repairs: &[ComposerRepair],
+    ) -> Result<Self, ComposerRowError> {
+        let mut parsed = ParsedRow::parse(raw, polarity)?;
+        // Check m/z before DBE: m/z rejects the wrong polarity, so a polarity
+        // inference failure reports the DBE of the correct polarity.
+        if let Err(error) = parsed.check_mz(mz_check_tolerance_mz) {
+            parsed.repair(error, repairs)?;
+        }
+        if let Err(error) = parsed.check_dbe() {
+            parsed.repair(error, repairs)?;
+        }
+        Ok(parsed.row)
+    }
+}
+
+/// A parsed row and the file columns it is cross-checked against.
+struct ParsedRow {
+    row: ComposerRow,
+    assigned_mz: f64,
+    file_dbe: f64,
+}
+
+impl ParsedRow {
+    fn parse(raw: &RawComposerRow<'_>, polarity: Polarity) -> Result<Self, ComposerRowError> {
         let (peak_id, mz, intensity) = raw.peak()?;
 
         let assigned_mz =
@@ -348,31 +407,91 @@ impl ComposerRow {
 
         let assignment: Assignment = build_assignment(neutral, adduct, polarity)?;
 
-        // Check m/z before DBE: m/z rejects the wrong polarity, so a polarity
-        // inference failure reports the DBE of the correct polarity.
-        let calculated = assignment.ion().mass_to_charge();
-        if (calculated - assigned_mz).abs() > mz_check_tolerance_mz {
+        Ok(Self {
+            row: ComposerRow {
+                peak_id,
+                mz,
+                intensity,
+                assignment,
+                repairs: Vec::new(),
+            },
+            assigned_mz,
+            file_dbe,
+        })
+    }
+
+    fn ion_formula(&self) -> &Formula {
+        self.row.assignment.ion().formula()
+    }
+
+    fn check_mz(&self, tolerance: f64) -> Result<(), ComposerRowError> {
+        let calculated = self.row.assignment.ion().mass_to_charge();
+        if (calculated - self.assigned_mz).abs() > tolerance {
             return Err(ComposerRowError::AssignedMzMismatch {
-                file: assigned_mz,
+                file: self.assigned_mz,
                 calculated,
             });
         }
+        Ok(())
+    }
 
-        let calculated_dbe = assignment.ion().formula().dbe();
+    fn check_dbe(&self) -> Result<(), ComposerRowError> {
+        let calculated = self.ion_formula().dbe()?;
         // Ion DBEs are multiples of 0.5, which f64 represents exactly.
-        if calculated_dbe != file_dbe {
+        if calculated != self.file_dbe {
             return Err(ComposerRowError::DbeMismatch {
-                file: file_dbe,
-                calculated: calculated_dbe,
+                file: self.file_dbe,
+                calculated,
             });
         }
+        Ok(())
+    }
 
-        Ok(Self {
-            peak_id,
-            mz,
-            intensity,
-            assignment: assignment,
-        })
+    /// Accepts a failed check if the opted-in repair for its error explains
+    /// it, recording the repair; otherwise returns the error.
+    fn repair(
+        &mut self,
+        error: ComposerRowError,
+        repairs: &[ComposerRepair],
+    ) -> Result<(), ComposerRowError> {
+        let repair = match error {
+            ComposerRowError::AssignedMzMismatch { file, calculated } => self
+                .fix_isotope_masses(file, calculated)
+                .then_some(ComposerRepair::CorrectIsotopeMasses),
+            ComposerRowError::DbeMismatch { file, calculated } => self
+                .fix_trivalent_sodium_dbe(file, calculated)
+                .then_some(ComposerRepair::TrivalentSodiumDbe),
+            _ => None,
+        };
+        match repair {
+            Some(repair) if repairs.contains(&repair) => {
+                self.row.repairs.push(repair);
+                Ok(())
+            }
+            _ => Err(error),
+        }
+    }
+
+    /// See [`ComposerRepair::CorrectIsotopeMasses`].
+    fn fix_isotope_masses(&self, file: f64, calculated: f64) -> bool {
+        let has_non_carbon_isotope = self
+            .ion_formula()
+            .atom_counts()
+            .iter()
+            .any(|count| count.atom.isotope_was_specified() && count.atom.symbol() != "C");
+        has_non_carbon_isotope && (calculated - file).abs() <= ISOTOPE_MZ_CHECK_TOLERANCE_MZ
+    }
+
+    /// See [`ComposerRepair::TrivalentSodiumDbe`].
+    fn fix_trivalent_sodium_dbe(&self, file: f64, calculated: f64) -> bool {
+        let sodium: i32 = self
+            .ion_formula()
+            .atom_counts()
+            .iter()
+            .filter(|count| count.atom.symbol() == "Na")
+            .map(|count| count.count)
+            .sum();
+        sodium != 0 && file == calculated + f64::from(sodium)
     }
 }
 
@@ -503,6 +622,7 @@ fn read_reported<R: Read>(
     let header = lines.next().ok_or(ComposerReadError::MissingHeader)??;
     let columns = ComposerColumns::from_header(header.trim_start_matches('\u{feff}'))?;
     let tolerance = options.mz_check_tolerance_mz;
+    let repairs = policy.repairs.as_slice();
 
     let mut polarity = match options.polarity {
         PolarityMode::Known(polarity) => Some(polarity),
@@ -539,16 +659,16 @@ fn read_reported<R: Read>(
         };
 
         if let Some(polarity) = polarity {
-            let row = row_with_polarity(&raw, polarity, tolerance);
+            let row = row_with_polarity(&raw, polarity, tolerance, repairs);
             rows.accept(line_number, &raw, row)?;
             continue;
         }
-        match infer_row_polarity(&raw, tolerance) {
+        match infer_row_polarity(&raw, tolerance, repairs) {
             Ok(Some((inferred, row))) => {
                 polarity = Some(inferred);
                 for (pending_line, text, _) in pending.drain(..) {
                     let raw = split(&text, &columns);
-                    let row = row_with_polarity(&raw, inferred, tolerance);
+                    let row = row_with_polarity(&raw, inferred, tolerance, repairs);
                     rows.accept(pending_line, &raw, row)?;
                 }
                 rows.accept(line_number, &raw, Ok(row))?;
@@ -652,9 +772,15 @@ impl RowSink<'_> {
         raw: &RawComposerRow<'_>,
         row: Result<ComposerRow, ComposerRowError>,
     ) -> Result<(), ComposerReadError> {
-        match row.and_then(|row| self.table.push(row)) {
-            Ok(()) => {
+        match row.and_then(|row| {
+            let repairs = row.repairs.clone();
+            self.table.push(row).map(|()| repairs)
+        }) {
+            Ok(repairs) => {
                 self.report.rows_accepted += 1;
+                for repair in repairs {
+                    *self.report.repaired.entry(repair).or_default() += 1;
+                }
                 Ok(())
             }
             Err(error) => self.reject(line, Some(raw), error),
@@ -719,10 +845,11 @@ fn row_with_polarity(
     raw: &RawComposerRow<'_>,
     polarity: Polarity,
     tolerance: f64,
+    repairs: &[ComposerRepair],
 ) -> Result<ComposerRow, ComposerRowError> {
-    ComposerRow::from_raw(raw, polarity, tolerance).map_err(|error| {
+    ComposerRow::from_raw_with_repairs(raw, polarity, tolerance, repairs).map_err(|error| {
         let found = opposite(polarity);
-        match ComposerRow::from_raw(raw, found, tolerance) {
+        match ComposerRow::from_raw_with_repairs(raw, found, tolerance, repairs) {
             Ok(_) => ComposerRowError::PolarityMismatch {
                 expected: polarity,
                 found,
@@ -739,10 +866,11 @@ fn row_with_polarity(
 fn infer_row_polarity(
     raw: &RawComposerRow<'_>,
     tolerance: f64,
+    repairs: &[ComposerRepair],
 ) -> Result<Option<(Polarity, ComposerRow)>, ComposerRowError> {
     match (
-        ComposerRow::from_raw(raw, Polarity::Positive, tolerance),
-        ComposerRow::from_raw(raw, Polarity::Negative, tolerance),
+        ComposerRow::from_raw_with_repairs(raw, Polarity::Positive, tolerance, repairs),
+        ComposerRow::from_raw_with_repairs(raw, Polarity::Negative, tolerance, repairs),
     ) {
         (Ok(row), Err(_)) => Ok(Some((Polarity::Positive, row))),
         (Err(_), Ok(row)) => Ok(Some((Polarity::Negative, row))),
@@ -800,6 +928,8 @@ pub enum ComposerRowError {
     AssignedMzMismatch { file: f64, calculated: f64 },
     #[error("calculated ion DBE {calculated} disagrees with DBE column {file}")]
     DbeMismatch { file: f64, calculated: f64 },
+    #[error("cannot calculate ion DBE: {0}")]
+    UnknownValence(#[from] UnknownValenceError),
     #[error("row fits {found:?} polarity, expected {expected:?}")]
     PolarityMismatch { expected: Polarity, found: Polarity },
 }
@@ -814,6 +944,7 @@ impl ComposerRowError {
             Self::Adduct(_) => ComposerRowErrorKind::InvalidAdduct,
             Self::AssignedMzMismatch { .. } => ComposerRowErrorKind::AssignedMzMismatch,
             Self::DbeMismatch { .. } => ComposerRowErrorKind::DbeMismatch,
+            Self::UnknownValence(_) => ComposerRowErrorKind::UnknownValence,
             Self::PolarityMismatch { .. } => ComposerRowErrorKind::PolarityMismatch,
             Self::ConflictingPeakData { .. } => ComposerRowErrorKind::ConflictingPeakData,
         }
@@ -886,6 +1017,9 @@ mod tests {
             "rows: read {}, accepted {}",
             report.rows_read, report.rows_accepted
         ));
+        for (repair, count) in &report.repaired {
+            lines.push(format!("repaired: {repair:?}×{count}"));
+        }
         for row in &report.diagnostics {
             let handling = row
                 .skipped
@@ -901,6 +1035,99 @@ mod tests {
         policy: &ComposerReadPolicy,
     ) -> String {
         summary(&read_with_report(csv.as_bytes(), options, policy))
+    }
+
+    #[test]
+    fn trivalent_sodium_dbe_is_an_opt_in_repair() {
+        let sodium = csv_row(7, "C3 H5 O4 Na1 [H]", Polarity::Negative);
+        let other = csv_row(8, "C6 H6 O6 [H]", Polarity::Negative);
+        let csv = format!("{HEADER}{}{other}", sodium.replace(",1.5\n", ",2.5\n"));
+        let options = ComposerReadOptions::default();
+        insta::assert_snapshot!(read_policy(&csv, &options, &ComposerReadPolicy::default()), @r"
+        error: line 2: DbeMismatch
+        rows: read 1, accepted 0
+        line 2: DbeMismatch, unhandled
+        ");
+
+        let policy = ComposerReadPolicy {
+            repairs: vec![ComposerRepair::TrivalentSodiumDbe],
+            ..ComposerReadPolicy::default()
+        };
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @r"
+        peaks: 7×1 8×1
+        polarity: Negative
+        rows: read 2, accepted 2
+        repaired: TrivalentSodiumDbe×1
+        ");
+
+        // Only an offset of exactly one per Na is accepted.
+        let csv = format!("{HEADER}{}{other}", sodium.replace(",1.5\n", ",3.5\n"));
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @r"
+        error: line 2: DbeMismatch
+        rows: read 1, accepted 0
+        line 2: DbeMismatch, unhandled
+        ");
+    }
+
+    #[test]
+    fn isotope_mz_tolerance_is_an_opt_in_repair() {
+        // Assigned m/z values with 17O at 16O + the 13C spacing; the second row
+        // keeps 34S exact.
+        let oxygen_17 = csv_row(7, "C41H16O3 17O [H]", Polarity::Negative)
+            .replace(",572.101800,", ",572.100937,");
+        let mixed = csv_row(8, "C20H30O3S 17O 34S [H]", Polarity::Negative)
+            .replace(",400.151288,", ",400.150426,");
+        let csv = format!("{HEADER}{oxygen_17}{mixed}");
+        let options = ComposerReadOptions::new("inline", Polarity::Negative);
+        insta::assert_snapshot!(read_policy(&csv, &options, &ComposerReadPolicy::default()), @"
+        error: line 2: AssignedMzMismatch
+        rows: read 1, accepted 0
+        line 2: AssignedMzMismatch, unhandled
+        ");
+
+        let policy = ComposerReadPolicy {
+            repairs: vec![ComposerRepair::CorrectIsotopeMasses],
+            ..ComposerReadPolicy::default()
+        };
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @"
+        peaks: 7×1 8×1
+        polarity: Negative
+        rows: read 2, accepted 2
+        repaired: CorrectIsotopeMasses×2
+        ");
+
+        // The looser tolerance needs a non-carbon isotope and still has a limit.
+        let plain =
+            csv_row(9, "C6 H6 O6 [H]", Polarity::Negative).replace(",173.009161,", ",173.008161,");
+        let csv = format!("{HEADER}{plain}");
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @"
+        error: line 2: AssignedMzMismatch
+        rows: read 1, accepted 0
+        line 2: AssignedMzMismatch, unhandled
+        ");
+        let csv = format!(
+            "{HEADER}{}",
+            oxygen_17.replace(",572.100937,", ",572.095000,")
+        );
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @"
+        error: line 2: AssignedMzMismatch
+        rows: read 1, accepted 0
+        line 2: AssignedMzMismatch, unhandled
+        ");
+    }
+
+    #[test]
+    fn elements_without_a_valence_are_reported() {
+        let csv = format!(
+            "{HEADER}{}",
+            csv_row(7, "C34 H32 N4 Ni1 [H]", Polarity::Negative)
+        );
+        let options = ComposerReadOptions::default();
+        insta::assert_snapshot!(read_policy(&csv, &options, &ComposerReadPolicy::default()), @r"
+        error: line 2: UnknownValence
+        rows: read 1, accepted 0
+        line 2: UnknownValence, unhandled
+        ");
     }
 
     #[test]
@@ -1305,6 +1532,7 @@ mod tests {
     const HEADER: &str = "Peak #,Peak m/z,Intensity,Assigned m/z,Formula,Adduct,DBE\n";
 
     /// A Composer row whose Assigned m/z and DBE are calculated for `polarity`.
+    /// The DBE is 0 when an element has no valence.
     fn csv_row(peak_id: u64, formula: &str, polarity: Polarity) -> String {
         let (neutral, adduct) = split_adduct_suffix(formula).unwrap();
         let assignment = build_assignment(neutral, adduct, polarity).unwrap();
@@ -1313,7 +1541,7 @@ mod tests {
             "{peak_id},1,1,{mz:.6},{formula},{adduct},{dbe:.1}\n",
             mz = ion.mass_to_charge(),
             adduct = adduct.unwrap_or(""),
-            dbe = ion.formula().dbe(),
+            dbe = ion.formula().dbe().unwrap_or(0.0),
         )
     }
 
