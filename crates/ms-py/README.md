@@ -88,7 +88,9 @@ for peak in distribution.peaks:
 ```
 
 - `parse_formula(input)` returns a `FormulaResult` with the core's `formula` string,
-  monoisotopic `mass`, `dbe`, and `atom_counts`. Explicit isotopes use the core
+  monoisotopic `mass`, `dbe`, and `atom_counts`. `dbe` uses each element's
+  lowest common valence (Na = 1, S = 2, P = 3) and is `None` for elements
+  without one, such as transition metals. Explicit isotopes use the core
   syntax, e.g. `^13CH4`, or a bare mass number as the first token of the
   formula or a group, or after whitespace, e.g. `C24 13C1 H38`. Element order
   is preserved, not converted to Hill order.

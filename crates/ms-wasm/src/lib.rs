@@ -19,10 +19,12 @@ use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::*;
 
 #[derive(Serialize, Tsify)]
+#[tsify(missing_as_null)]
 pub struct FormulaResult {
     formula: String,
     mass: f64,
-    dbe: f64,
+    /// `null` when an element has no valence for the DBE calculation.
+    dbe: Option<f64>,
     atom_counts: Vec<AtomCount>,
 }
 
@@ -32,7 +34,7 @@ pub struct IonResult {
     formula: String,
     charge: i32,
     mass: f64,
-    dbe: f64,
+    dbe: Option<f64>,
     mass_to_charge: Option<f64>,
     atom_counts: Vec<AtomCount>,
 }
@@ -744,6 +746,6 @@ fn formula_result(formula: &Formula) -> FormulaResult {
                 total_mass: atom_count.mass(),
             })
             .collect(),
-        dbe: formula.dbe(),
+        dbe: formula.dbe().ok(),
     }
 }

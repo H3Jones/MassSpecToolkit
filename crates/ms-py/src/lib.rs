@@ -26,7 +26,7 @@ struct AtomCount {
 struct FormulaResult {
     formula: String,
     mass: f64,
-    dbe: f64,
+    dbe: Option<f64>,
     atom_counts: Vec<AtomCount>,
 }
 
@@ -36,7 +36,7 @@ struct IonResult {
     formula: String,
     charge: i32,
     mass: f64,
-    dbe: f64,
+    dbe: Option<f64>,
     mass_to_charge: Option<f64>,
     atom_counts: Vec<AtomCount>,
 }
@@ -70,7 +70,7 @@ fn formula_result(formula: &Formula) -> FormulaResult {
     FormulaResult {
         formula: formula.to_string(),
         mass: formula.mass(),
-        dbe: formula.dbe(),
+        dbe: formula.dbe().ok(),
         atom_counts: formula
             .atom_counts()
             .iter()
