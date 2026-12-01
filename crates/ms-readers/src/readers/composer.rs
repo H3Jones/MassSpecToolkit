@@ -11,7 +11,9 @@
 //! every row against [`Formula::dbe`], which uses element valences. Some
 //! exports count Na as trivalent; see [`ComposerRepair::TrivalentSodiumDbe`].
 //! Some exports give labelled isotopes such as `17O` an approximate mass; see
-//! [`ComposerRepair::CorrectIsotopeMasses`].
+//! [`ComposerRepair::CorrectIsotopeMasses`]. Some formulas disagree with the
+//! Class column (Ba, P or V missing, spurious Na or Cl); see
+//! [`ComposerRepair::ElementsFromClass`].
 //!
 //! Polarity is not recorded in the file. The caller either supplies it
 //! ([`PolarityMode::Known`]) or lets the reader infer it ([`PolarityMode::Infer`]):
@@ -42,6 +44,10 @@ const DEFAULT_MZ_CHECK_TOLERANCE_MZ: f64 = 2e-6;
 /// m/z tolerance for [`ComposerRepair::CorrectIsotopeMasses`]. Covers the
 /// observed approximations (17O +0.0009, 18O −0.0025, 2H +0.0029, 33S −0.0040).
 pub const ISOTOPE_MZ_CHECK_TOLERANCE_MZ: f64 = 0.005;
+
+/// m/z tolerance for [`ComposerRepair::ElementsFromClass`]. Composer's 138Ba
+/// mass is about 6e-6 lower than ours.
+pub const ELEMENTS_FROM_CLASS_MZ_CHECK_TOLERANCE_MZ: f64 = 1e-5;
 
 /// How the ion polarity is determined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,8 +131,8 @@ pub enum ComposerSkipAction {
 }
 
 /// Opt-in acceptance of known export conventions that fail a strict check.
-/// A repair never changes the assignment; rows that need one are counted in
-/// [`ComposerReadReport::repaired`].
+/// Rows that need one are counted in [`ComposerReadReport::repaired`]. Only
+/// [`ElementsFromClass`](Self::ElementsFromClass) changes the assignment.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ComposerRepair {
@@ -140,6 +146,15 @@ pub enum ComposerRepair {
     /// isotope plus the 13C−12C spacing per extra neutron); the assignment
     /// keeps exact masses.
     CorrectIsotopeMasses,
+    /// Reconcile the neutral formula's elements other than C and H with the
+    /// Class column: add elements only Class has, with Class's count (e.g.
+    /// Formula `C20 H24 O2 [Na]`, Class `BaO2`), and remove elements Class
+    /// lacks (e.g. Formula `C7H16N2S2Na2 [Na]`, Class `N2S2`). Elements on both
+    /// sides are kept as written. Changes the assignment. Accepted only if the
+    /// Assigned m/z then fits within [`ELEMENTS_FROM_CLASS_MZ_CHECK_TOLERANCE_MZ`]
+    /// and the DBE column fits either the new ion or the formula as written
+    /// (Composer's DBE for an omitted P or V ignores it).
+    ElementsFromClass,
 }
 
 /// How row errors are handled. The default is strict: no skips, no repairs,
@@ -235,6 +250,7 @@ struct ComposerColumns {
     formula: usize,
     adduct: usize,
     dbe: usize,
+    class: Option<usize>,
     column_count: usize,
 }
 
@@ -242,15 +258,13 @@ impl ComposerColumns {
     /// Finds required columns by (trimmed) header name: `Peak #`, `Peak m/z`,
     /// `Intensity`, `Assigned m/z`, `Formula`, `Adduct`, `DBE`. Returns
     /// [`ComposerReadError::MissingColumn`] for the first one not present.
+    /// `Class` is optional.
     fn from_header(header: &str) -> Result<Self, ComposerReadError> {
         let names: Vec<&str> = header.split(',').map(str::trim).collect();
 
-        let required = |name: &'static str| {
-            names
-                .iter()
-                .position(|&column| column == name)
-                .ok_or(ComposerReadError::MissingColumn(name))
-        };
+        let optional = |name: &str| names.iter().position(|&column| column == name);
+        let required =
+            |name: &'static str| optional(name).ok_or(ComposerReadError::MissingColumn(name));
 
         Ok(Self {
             peak_id: required("Peak #")?,
@@ -260,6 +274,7 @@ impl ComposerColumns {
             formula: required("Formula")?,
             adduct: required("Adduct")?,
             dbe: required("DBE")?,
+            class: optional("Class"),
             column_count: names.len(),
         })
     }
@@ -278,6 +293,8 @@ pub struct RawComposerRow<'a> {
     pub adduct: &'a str,
     /// The ion's DBE, e.g. `4.5`.
     pub dbe: &'a str,
+    /// Heteroatom class, e.g. `BaO2`; empty if the column is absent.
+    pub class: &'a str,
 }
 
 impl<'a> RawComposerRow<'a> {
@@ -323,6 +340,7 @@ impl<'a> RawComposerRow<'a> {
             formula: fields[columns.formula],
             adduct: fields[columns.adduct],
             dbe: fields[columns.dbe],
+            class: columns.class.map_or("", |index| fields[index]),
         })
     }
 }
@@ -361,7 +379,8 @@ impl ComposerRow {
     ) -> Result<Self, ComposerRowError> {
         let mut parsed = ParsedRow::parse(raw, polarity)?;
         // Check m/z before DBE: m/z rejects the wrong polarity, so a polarity
-        // inference failure reports the DBE of the correct polarity.
+        // inference failure reports the DBE of the correct polarity. A repair
+        // may change the assignment, so DBE is checked after it.
         if let Err(error) = parsed.check_mz(mz_check_tolerance_mz) {
             parsed.repair(error, repairs)?;
         }
@@ -373,14 +392,21 @@ impl ComposerRow {
 }
 
 /// A parsed row and the file columns it is cross-checked against.
-struct ParsedRow {
+struct ParsedRow<'a> {
     row: ComposerRow,
     assigned_mz: f64,
     file_dbe: f64,
+    neutral: &'a str,
+    adduct: Option<&'a str>,
+    polarity: Polarity,
+    class: &'a str,
+    /// The ion as written, kept when [`ComposerRepair::ElementsFromClass`]
+    /// replaces the assignment.
+    written_ion: Option<Formula>,
 }
 
-impl ParsedRow {
-    fn parse(raw: &RawComposerRow<'_>, polarity: Polarity) -> Result<Self, ComposerRowError> {
+impl<'a> ParsedRow<'a> {
+    fn parse(raw: &RawComposerRow<'a>, polarity: Polarity) -> Result<Self, ComposerRowError> {
         let (peak_id, mz, intensity) = raw.peak()?;
 
         let assigned_mz =
@@ -417,6 +443,11 @@ impl ParsedRow {
             },
             assigned_mz,
             file_dbe,
+            neutral,
+            adduct,
+            polarity,
+            class: raw.class,
+            written_ion: None,
         })
     }
 
@@ -447,29 +478,99 @@ impl ParsedRow {
         Ok(())
     }
 
-    /// Accepts a failed check if the opted-in repair for its error explains
+    /// Accepts a failed check if an opted-in repair for its error explains
     /// it, recording the repair; otherwise returns the error.
     fn repair(
         &mut self,
         error: ComposerRowError,
         repairs: &[ComposerRepair],
     ) -> Result<(), ComposerRowError> {
+        let opted = |repair| repairs.contains(&repair);
         let repair = match error {
-            ComposerRowError::AssignedMzMismatch { file, calculated } => self
-                .fix_isotope_masses(file, calculated)
-                .then_some(ComposerRepair::CorrectIsotopeMasses),
-            ComposerRowError::DbeMismatch { file, calculated } => self
-                .fix_trivalent_sodium_dbe(file, calculated)
-                .then_some(ComposerRepair::TrivalentSodiumDbe),
+            ComposerRowError::AssignedMzMismatch { file, calculated } => {
+                if opted(ComposerRepair::ElementsFromClass) && self.fix_elements_from_class() {
+                    Some(ComposerRepair::ElementsFromClass)
+                } else if opted(ComposerRepair::CorrectIsotopeMasses)
+                    && self.fix_isotope_masses(file, calculated)
+                {
+                    Some(ComposerRepair::CorrectIsotopeMasses)
+                } else {
+                    None
+                }
+            }
+            ComposerRowError::DbeMismatch { file, calculated } => {
+                if opted(ComposerRepair::TrivalentSodiumDbe)
+                    && self.fix_trivalent_sodium_dbe(file, calculated)
+                {
+                    Some(ComposerRepair::TrivalentSodiumDbe)
+                } else {
+                    self.dbe_fits_written_formula()
+                        .then_some(ComposerRepair::ElementsFromClass)
+                }
+            }
+            ComposerRowError::UnknownValence(_) => self
+                .dbe_fits_written_formula()
+                .then_some(ComposerRepair::ElementsFromClass),
             _ => None,
         };
         match repair {
-            Some(repair) if repairs.contains(&repair) => {
-                self.row.repairs.push(repair);
+            Some(repair) => {
+                if !self.row.repairs.contains(&repair) {
+                    self.row.repairs.push(repair);
+                }
                 Ok(())
             }
-            _ => Err(error),
+            None => Err(error),
         }
+    }
+
+    /// Whether the DBE column fits the formula as written, before
+    /// [`ComposerRepair::ElementsFromClass`] changed it.
+    fn dbe_fits_written_formula(&self) -> bool {
+        self.written_ion
+            .as_ref()
+            .and_then(|ion| ion.dbe().ok())
+            .is_some_and(|dbe| dbe == self.file_dbe)
+    }
+
+    /// See [`ComposerRepair::ElementsFromClass`]. Replaces the assignment if
+    /// the reconciled ion fits the Assigned m/z.
+    fn fix_elements_from_class(&mut self) -> bool {
+        let (Ok(class), Ok(neutral)) = (Formula::parse(self.class), Formula::parse(self.neutral))
+        else {
+            return false;
+        };
+        let is_heteroatom = |symbol: &str| symbol != "C" && symbol != "H";
+        let mut tokens = Vec::new();
+        let mut changed = false;
+        for count in neutral.atom_counts() {
+            let symbol = count.atom.symbol();
+            if is_heteroatom(symbol) && count_element(&class, symbol) == 0 {
+                changed = true;
+            } else {
+                tokens.push(count.to_string());
+            }
+        }
+        for count in class.atom_counts() {
+            let symbol = count.atom.symbol();
+            if is_heteroatom(symbol) && count_element(&neutral, symbol) == 0 {
+                tokens.push(count.to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        let Ok(assignment) = build_assignment(&tokens.join(" "), self.adduct, self.polarity) else {
+            return false;
+        };
+        let calculated = assignment.ion().mass_to_charge();
+        if (calculated - self.assigned_mz).abs() > ELEMENTS_FROM_CLASS_MZ_CHECK_TOLERANCE_MZ {
+            return false;
+        }
+        self.written_ion = Some(self.ion_formula().clone());
+        self.row.assignment = assignment;
+        true
     }
 
     /// See [`ComposerRepair::CorrectIsotopeMasses`].
@@ -484,15 +585,19 @@ impl ParsedRow {
 
     /// See [`ComposerRepair::TrivalentSodiumDbe`].
     fn fix_trivalent_sodium_dbe(&self, file: f64, calculated: f64) -> bool {
-        let sodium: i32 = self
-            .ion_formula()
-            .atom_counts()
-            .iter()
-            .filter(|count| count.atom.symbol() == "Na")
-            .map(|count| count.count)
-            .sum();
+        let sodium = count_element(self.ion_formula(), "Na");
         sodium != 0 && file == calculated + f64::from(sodium)
     }
+}
+
+/// Total atoms of `symbol`, including labelled isotopes.
+fn count_element(formula: &Formula, symbol: &str) -> i32 {
+    formula
+        .atom_counts()
+        .iter()
+        .filter(|count| count.atom.symbol() == symbol)
+        .map(|count| count.count)
+        .sum()
 }
 
 /// Splits `C21 H34 [H]` into (`C21 H34`, Some(`H`)); no bracket gives `None`.
@@ -1071,12 +1176,16 @@ mod tests {
 
     #[test]
     fn isotope_mz_tolerance_is_an_opt_in_repair() {
-        // Assigned m/z values with 17O at 16O + the 13C spacing; the second row
-        // keeps 34S exact.
-        let oxygen_17 = csv_row(7, "C41H16O3 17O [H]", Polarity::Negative)
-            .replace(",572.101800,", ",572.100937,");
-        let mixed = csv_row(8, "C20H30O3S 17O 34S [H]", Polarity::Negative)
-            .replace(",400.151288,", ",400.150426,");
+        let with_mz_offset = |peak_id, formula, offset: f64| {
+            let row = csv_row(peak_id, formula, Polarity::Negative);
+            let mut fields: Vec<_> = row.trim_end().split(',').map(str::to_owned).collect();
+            let assigned_mz = fields[3].parse::<f64>().unwrap();
+            fields[3] = format!("{:.6}", assigned_mz + offset);
+            format!("{}\n", fields.join(","))
+        };
+        // Synthetic rows use a small approximate-mass offset for 17O.
+        let oxygen_17 = with_mz_offset(7, "C2 H4 O 17O [H]", -0.001);
+        let mixed = with_mz_offset(8, "C2 H4 O 17O S 34S [H]", -0.001);
         let csv = format!("{HEADER}{oxygen_17}{mixed}");
         let options = ComposerReadOptions::new("inline", Polarity::Negative);
         insta::assert_snapshot!(read_policy(&csv, &options, &ComposerReadPolicy::default()), @"
@@ -1097,22 +1206,139 @@ mod tests {
         ");
 
         // The looser tolerance needs a non-carbon isotope and still has a limit.
-        let plain =
-            csv_row(9, "C6 H6 O6 [H]", Polarity::Negative).replace(",173.009161,", ",173.008161,");
+        let plain = with_mz_offset(9, "C2 H4 O2 [H]", -0.001);
         let csv = format!("{HEADER}{plain}");
         insta::assert_snapshot!(read_policy(&csv, &options, &policy), @"
         error: line 2: AssignedMzMismatch
         rows: read 1, accepted 0
         line 2: AssignedMzMismatch, unhandled
         ");
-        let csv = format!(
-            "{HEADER}{}",
-            oxygen_17.replace(",572.100937,", ",572.095000,")
-        );
+        let csv = format!("{HEADER}{}", with_mz_offset(7, "C2 H4 O 17O [H]", -0.006));
         insta::assert_snapshot!(read_policy(&csv, &options, &policy), @"
         error: line 2: AssignedMzMismatch
         rows: read 1, accepted 0
         line 2: AssignedMzMismatch, unhandled
+        ");
+    }
+
+    #[test]
+    fn elements_from_class_is_an_opt_in_repair() {
+        let ba_assigned_mz = build_assignment("C2 H4 O Ba", Some("Na"), Polarity::Positive)
+            .unwrap()
+            .ion()
+            .mass_to_charge()
+            .to_string();
+        let raw = RawComposerRow {
+            peak_id: "1",
+            mz: &ba_assigned_mz,
+            intensity: "1000",
+            assigned_mz: &ba_assigned_mz,
+            formula: "C2 H4 O [Na]",
+            adduct: "Na",
+            dbe: "0.5",
+            class: "BaO",
+        };
+        let tolerance = DEFAULT_MZ_CHECK_TOLERANCE_MZ;
+        let repairs = [ComposerRepair::ElementsFromClass];
+        assert!(matches!(
+            ComposerRow::from_raw(&raw, Polarity::Positive, tolerance),
+            Err(ComposerRowError::AssignedMzMismatch { .. })
+        ));
+
+        let row = ComposerRow::from_raw_with_repairs(&raw, Polarity::Positive, tolerance, &repairs)
+            .unwrap();
+        assert_eq!(row.repairs, repairs);
+        assert_eq!(
+            row.assignment.ion().formula(),
+            &Formula::parse("C2 H4 Ba1 Na1 O1").unwrap()
+        );
+
+        // Elements Class lacks are removed: Na2 is spurious, Na is the adduct
+        // ([M+Na]-).
+        let sodium_assigned_mz = build_assignment("C2 H4 O", Some("Na"), Polarity::Negative)
+            .unwrap()
+            .ion()
+            .mass_to_charge()
+            .to_string();
+        let spurious_sodium = RawComposerRow {
+            peak_id: "2",
+            mz: &sodium_assigned_mz,
+            intensity: "2000",
+            assigned_mz: &sodium_assigned_mz,
+            formula: "C2 H4 O Na2 [Na]",
+            adduct: "Na",
+            dbe: "0.5",
+            class: "O",
+        };
+        let row = ComposerRow::from_raw_with_repairs(
+            &spurious_sodium,
+            Polarity::Negative,
+            tolerance,
+            &repairs,
+        )
+        .unwrap();
+        assert_eq!(
+            row.assignment.ion().formula(),
+            &Formula::parse("C2 H4 Na1 O1").unwrap()
+        );
+
+        // The DBE column may describe the formula as written: V has no
+        // valence, so only the V-free formula gives Composer's DBE.
+        let vanadium_assigned_mz = build_assignment("C2 H4 O V", Some("H"), Polarity::Positive)
+            .unwrap()
+            .ion()
+            .mass_to_charge()
+            .to_string();
+        let vanadium = RawComposerRow {
+            peak_id: "3",
+            mz: &vanadium_assigned_mz,
+            intensity: "3000",
+            assigned_mz: &vanadium_assigned_mz,
+            formula: "C2 H4 O [H]",
+            adduct: "H",
+            dbe: "0.5",
+            class: "OV",
+        };
+        let row =
+            ComposerRow::from_raw_with_repairs(&vanadium, Polarity::Positive, tolerance, &repairs)
+                .unwrap();
+        assert_eq!(row.repairs, repairs);
+        assert_eq!(
+            row.assignment.ion().formula(),
+            &Formula::parse("C2 H5 O1 V1").unwrap()
+        );
+
+        // The reconciled ion must fit the Assigned m/z.
+        let wrong_ba_mz = format!("{:.8}", ba_assigned_mz.parse::<f64>().unwrap() + 0.00002);
+        for raw in [
+            RawComposerRow { class: "O2", ..raw },
+            RawComposerRow { class: "", ..raw },
+            RawComposerRow {
+                assigned_mz: &wrong_ba_mz,
+                ..raw
+            },
+        ] {
+            assert!(matches!(
+                ComposerRow::from_raw_with_repairs(&raw, Polarity::Positive, tolerance, &repairs),
+                Err(ComposerRowError::AssignedMzMismatch { .. })
+            ));
+        }
+
+        // The reader takes Class from the header when present.
+        let csv = format!(
+            "Peak #,Peak m/z,Intensity,Assigned m/z,Formula,Adduct,DBE,Class\n\
+            1,{ba_assigned_mz},1000,{ba_assigned_mz},C2 H4 O [Na],Na,0.5,BaO\n"
+        );
+        let options = ComposerReadOptions::new("inline", Polarity::Positive);
+        let policy = ComposerReadPolicy {
+            repairs: repairs.to_vec(),
+            ..ComposerReadPolicy::default()
+        };
+        insta::assert_snapshot!(read_policy(&csv, &options, &policy), @"
+        peaks: 1×1
+        polarity: Positive
+        rows: read 1, accepted 1
+        repaired: ElementsFromClass×1
         ");
     }
 
@@ -1414,6 +1640,7 @@ mod tests {
                 formula: 6,
                 adduct: 0,
                 dbe: 7,
+                class: Some(3),
                 column_count: 8,
             }
         );
@@ -1452,6 +1679,7 @@ mod tests {
             formula: "C6 H6 [H]",
             adduct: "H",
             dbe: "3.5",
+            class: "",
         };
         assert!(check_adduct_mismatch(&raw, Some("H")).is_ok());
         assert!(matches!(
@@ -1510,6 +1738,7 @@ mod tests {
             formula: "C6 H6 O6 [H]",
             adduct: "H",
             dbe: "3.5",
+            class: "",
         };
         let composer_row =
             ComposerRow::from_raw(&raw_row, Polarity::Positive, DEFAULT_MZ_CHECK_TOLERANCE_MZ)
