@@ -527,6 +527,80 @@ impl Run {
         Ok(self)
     }
 
+    /// Returns a run retaining only the candidates accepted by `keep`.
+    ///
+    /// The callback receives the peak row, its measured peak and each candidate
+    /// in their original order. Peaks, metadata and the original run are unchanged;
+    /// a peak with no retained candidates remains unassigned. If the run has no
+    /// assignment column, the returned run also has no assignment column.
+    pub fn filter_assignments(
+        &self,
+        mut keep: impl FnMut(usize, &Peak, &Assignment) -> bool,
+    ) -> Self {
+        let Some(assignments) = &self.assignments else {
+            return self.clone();
+        };
+        let mut filtered = PeakAssignments::with_capacity(self.peak_count(), 0);
+        for (row, peak) in self.peaks().enumerate() {
+            let candidates = assignments.candidates(row).expect("row is in bounds");
+            filtered.push_peak(
+                candidates
+                    .iter()
+                    .filter(|candidate| keep(row, &peak, candidate))
+                    .cloned(),
+            );
+        }
+        self.clone_with_assignments(filtered)
+    }
+
+    /// Returns a run with at most one candidate per peak.
+    ///
+    /// For each peak with candidates, `select` receives the peak row, measured
+    /// peak and candidates in their original order. It returns a candidate index,
+    /// or `None` to leave the peak unassigned. An out-of-range index is an error.
+    /// Empty candidate lists are left unassigned without calling `select`.
+    /// Peaks, metadata and the original run are unchanged; an absent assignment
+    /// column remains absent.
+    pub fn select_assignments(
+        &self,
+        mut select: impl FnMut(usize, &Peak, &[Assignment]) -> Option<usize>,
+    ) -> Result<Self, RunError> {
+        let Some(assignments) = &self.assignments else {
+            return Ok(self.clone());
+        };
+        let mut selected = PeakAssignments::with_capacity(self.peak_count(), 0);
+        for (row, peak) in self.peaks().enumerate() {
+            let candidates = assignments.candidates(row).expect("row is in bounds");
+            let index = if candidates.is_empty() {
+                None
+            } else {
+                select(row, &peak, candidates)
+            };
+            let candidate = match index {
+                Some(index) => Some(candidates.get(index).ok_or(
+                    RunError::InvalidAssignmentIndex {
+                        row,
+                        index,
+                        count: candidates.len(),
+                    },
+                )?),
+                None => None,
+            };
+            selected.push_peak(candidate.cloned());
+        }
+        Ok(self.clone_with_assignments(selected))
+    }
+
+    fn clone_with_assignments(&self, assignments: PeakAssignments) -> Self {
+        Self {
+            source: self.source.clone(),
+            peaks: self.peaks.clone(),
+            layout: self.layout.clone(),
+            summary: self.summary.clone(),
+            assignments: Some(assignments),
+        }
+    }
+
     /// Selects rows or whole scans with `minimum <= RT <= maximum`, in seconds.
     ///
     /// Bounds must be finite, nonnegative and ordered. Equal bounds select an
@@ -958,6 +1032,11 @@ pub enum RunError {
         expected: usize,
         actual: usize,
     },
+    InvalidAssignmentIndex {
+        row: usize,
+        index: usize,
+        count: usize,
+    },
     RtUnitMetadataMismatch,
     PeakRtInScanRun,
     DuplicatePeakId {
@@ -1013,6 +1092,10 @@ impl fmt::Display for RunError {
                 expected,
                 actual,
             } => write!(f, "{column} column has {actual} rows; expected {expected}"),
+            Self::InvalidAssignmentIndex { row, index, count } => write!(
+                f,
+                "row {row}: assignment index {index} is out of bounds for {count} candidates"
+            ),
             Self::RtUnitMetadataMismatch => {
                 f.write_str("RT values and source RT unit metadata must both be present or absent")
             }
@@ -1651,6 +1734,122 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn filters_candidates_without_removing_peaks() {
+        let run = selection_run()
+            .with_assignments(assignments(&[
+                &["C8H4", "C7O", "C6H3"],
+                &[],
+                &["C7O"],
+                &["C6H3"],
+                &[],
+            ]))
+            .unwrap();
+        let filtered = run.filter_assignments(|row, peak, candidate| {
+            assert_eq!(peak, &run.peak(row).unwrap());
+            row == 0 && candidate.ion().formula().to_string() != "C7O"
+        });
+
+        assert_eq!(
+            assigned_formulas(&filtered),
+            [vec!["C8H4", "C6H3"], vec![], vec![], vec![], vec![]]
+        );
+        assert_eq!(filtered.peak_ids(), run.peak_ids());
+        assert_eq!(filtered.source(), run.source());
+        assert_eq!(filtered.summary(), run.summary());
+        assert_eq!(
+            filtered.peaks().collect::<Vec<_>>(),
+            run.peaks().collect::<Vec<_>>()
+        );
+        assert_eq!(assigned_formulas(&run)[0], ["C8H4", "C7O", "C6H3"]);
+    }
+
+    #[test]
+    fn selects_candidates_and_rejects_invalid_indices() {
+        let run = selection_run()
+            .with_assignments(assignments(&[
+                &["C8H4", "C7O"],
+                &[],
+                &["C8H4", "C7O", "C6H3"],
+                &["C6H3"],
+                &[],
+            ]))
+            .unwrap();
+        let selected = run
+            .select_assignments(|row, peak, candidates| {
+                assert_eq!(peak, &run.peak(row).unwrap());
+                if row == 3 {
+                    None
+                } else {
+                    Some(candidates.len() - 1)
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            assigned_formulas(&selected),
+            [vec!["C7O"], vec![], vec!["C6H3"], vec![], vec![]]
+        );
+        assert_eq!(selected.peak_ids(), run.peak_ids());
+        assert_eq!(selected.summary(), run.summary());
+        assert_eq!(assigned_formulas(&run)[2], ["C8H4", "C7O", "C6H3"]);
+
+        assert_eq!(
+            run.select_assignments(|row, _, candidates| { (row == 2).then_some(candidates.len()) }),
+            Err(RunError::InvalidAssignmentIndex {
+                row: 2,
+                index: 3,
+                count: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn assignment_operations_preserve_absent_columns_and_scan_layout() {
+        let absent = scan_run();
+        assert_eq!(
+            absent.filter_assignments(|_, _, _| panic!("no candidates")),
+            absent
+        );
+        assert_eq!(
+            absent.select_assignments(|_, _, _| panic!("no candidates")),
+            Ok(absent.clone())
+        );
+
+        let run = absent
+            .with_assignments(assignments(&[
+                &["CH4", "C2H6"],
+                &[],
+                &["C3H8"],
+                &[],
+                &["C5H12"],
+            ]))
+            .unwrap();
+        let filtered = run.filter_assignments(|row, peak, _| {
+            assert_eq!(
+                peak.retention_time(),
+                run.peak(row).unwrap().retention_time()
+            );
+            row != 2
+        });
+        let selected = filtered.select_assignments(|_, _, _| Some(0)).unwrap();
+        assert_eq!(
+            assigned_formulas(&selected),
+            [vec!["CH4"], vec![], vec![], vec![], vec!["C5H12"]]
+        );
+        assert_eq!(selected.scans(), run.scans());
+        assert_eq!(selected.source(), run.source());
+        assert_eq!(selected.summary(), run.summary());
+        assert_eq!(
+            selected
+                .get_ms_level(2)
+                .unwrap()
+                .assignments()
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]
