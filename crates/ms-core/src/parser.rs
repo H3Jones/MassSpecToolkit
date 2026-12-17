@@ -208,7 +208,7 @@ fn parse_components(input: &str) -> Result<Vec<ParsedAtom>, FormulaParseError> {
     let mut atoms = Vec::new();
     for component in formula
         .into_inner()
-        .filter(|pair| pair.as_rule() == Rule::component)
+        .filter(|pair| matches!(pair.as_rule(), Rule::component | Rule::spaced_component))
     {
         append_component(component, &mut atoms)?;
     }
@@ -297,7 +297,7 @@ fn append_component(
         .next()
         .expect("component is not empty");
     match inner.as_rule() {
-        Rule::atom_count => append_atom_count(inner, atoms)?,
+        Rule::atom_count | Rule::spaced_atom_count => append_atom_count(inner, atoms)?,
         Rule::group => append_group(inner, atoms)?,
         _ => unreachable!("grammar only produces groups and atom counts in a component"),
     }
@@ -313,7 +313,7 @@ fn append_atom_count(
     let mut count = 1;
     for part in atom_count.into_inner() {
         match part.as_rule() {
-            Rule::isotope => {
+            Rule::isotope | Rule::bare_isotope => {
                 let value = part.as_str().trim_start_matches('^');
                 mass_number = Some(
                     value
@@ -367,7 +367,7 @@ fn append_group(
     let mut multiplier = 1;
     for part in group.into_inner() {
         match part.as_rule() {
-            Rule::component => append_component(part, &mut group_atoms)?,
+            Rule::component | Rule::spaced_component => append_component(part, &mut group_atoms)?,
             Rule::number => multiplier = parse_count(part.as_str())?,
             _ => unreachable!("grammar only produces components and a number in a group"),
         }
@@ -609,6 +609,34 @@ mod tests {
     }
 
     #[test]
+    fn accepts_bare_isotopes_first_or_after_whitespace() {
+        let caret = parse_formula("C24^13C1H38").unwrap();
+        let spaced = parse_formula("C24 13C1 H38").unwrap();
+        assert_eq!(caret.atom_counts(), spaced.atom_counts());
+        assert_eq!(spaced.atom_counts()[1].atom.mass_number(), 13);
+        assert_eq!(spaced.atom_counts()[1].count, 1);
+
+        let spaced_element = parse_formula("C 13C1").unwrap();
+        assert_eq!(spaced_element.atom_counts()[0].count, 1);
+        assert_eq!(spaced_element.atom_counts()[1].atom.mass_number(), 13);
+
+        let leading = parse_formula("13C1 H2").unwrap();
+        assert_eq!(leading.atom_counts()[0].atom.mass_number(), 13);
+        assert_eq!(leading.atom_counts()[1].count, 2);
+
+        let grouped = parse_formula("(13C1H)2").unwrap();
+        assert_eq!(grouped.atom_counts()[0].atom.mass_number(), 13);
+        assert_eq!(grouped.atom_counts()[0].count, 2);
+
+        for input in ["C 6", "C24 13", "(CH2) 2"] {
+            assert!(
+                matches!(parse_formula(input), Err(FormulaParseError::Syntax(_))),
+                "{input:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_unknown_isotopes_and_malformed_formulas() {
         assert!(matches!(
             parse_formula("^999C"),
@@ -661,7 +689,7 @@ mod tests {
         let grouped = Formula::parse("(Me)2").unwrap();
         assert_eq!(grouped.atom_counts()[0].count, 2);
         assert_eq!(grouped.atom_counts()[1].count, 6);
-    }    
+    }
 
     #[test]
     fn reports_overflow_when_multiplying_a_ligand_alias() {

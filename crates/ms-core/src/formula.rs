@@ -49,6 +49,33 @@ pub struct AtomCount {
     pub count: i32,
 }
 
+/// Lowest common valence of a main-group element, used by [`Formula::dbe`].
+/// Returns `None` for elements without a single conventional valence, such as
+/// transition metals.
+pub fn valence(symbol: &str) -> Option<u8> {
+    match symbol {
+        "H" | "D" | "T" | "Li" | "Na" | "K" | "Rb" | "Cs" | "F" | "Cl" | "Br" | "I" => Some(1),
+        "Be" | "Mg" | "Ca" | "Sr" | "Ba" | "O" | "S" | "Se" | "Te" => Some(2),
+        "B" | "Al" | "N" | "P" | "As" => Some(3),
+        "C" | "Si" | "Ge" => Some(4),
+        _ => None,
+    }
+}
+
+/// A formula contains an element with no valence for [`Formula::dbe`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnknownValenceError {
+    pub symbol: &'static str,
+}
+
+impl std::fmt::Display for UnknownValenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no valence defined for element {}", self.symbol)
+    }
+}
+
+impl std::error::Error for UnknownValenceError {}
+
 impl std::fmt::Display for AtomCount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.count == 0 {
@@ -191,24 +218,21 @@ impl Formula {
         }
     }
 
-    /// Calculates the double bond equivalent (DBE) of the formula.
+    /// Calculates the double bond equivalent (DBE) from element valences:
+    /// DBE = 1 + Σ nᵢ(vᵢ − 2) / 2, using each element's lowest common valence
+    /// from [`valence`]. For example, H, Na and halogens count −½, O and S 0,
+    /// N and P +½, and C +1 per atom.
     ///
-    /// This is given by the formula: DBE = (2C + 2 + N - H - X) / 2
-    /// where C, H, N are the counts of carbon, hydrogen, and nitrogen atoms, respectively,
-    /// and X is the total count of halogen atoms (F, Cl, Br, I).
-    pub fn dbe(&self) -> f64 {
-        let (mut c, mut h, mut n, mut halogen_count) = (0, 0, 0, 0);
+    /// Returns an error for the first element with no valence in the table,
+    /// such as a transition metal.
+    pub fn dbe(&self) -> Result<f64, UnknownValenceError> {
+        let mut twice_dbe = 2;
         for ac in &self.atom_counts {
-            match ac.atom.symbol() {
-                "C" => c = ac.count,
-                "H" => h = ac.count,
-                "N" => n = ac.count,
-                "F" | "Cl" | "Br" | "I" => halogen_count += ac.count,
-                _ => {}
-            }
+            let symbol = ac.atom.symbol();
+            let valence = valence(symbol).ok_or(UnknownValenceError { symbol })?;
+            twice_dbe += ac.count * (i32::from(valence) - 2);
         }
-
-        (2 * c + 2 + n - h - halogen_count) as f64 / 2.0
+        Ok(f64::from(twice_dbe) / 2.0)
     }
 
     /// Returns the ratios of heteroatoms (H/C and O/C) in the formula.
@@ -405,14 +429,21 @@ mod tests {
 
     #[test]
     fn calculates_double_bond_equivalent() {
-        let formula = Formula::parse("C6H12O6").unwrap();
-        assert_eq!(formula.dbe(), 1.0);
+        let dbe = |formula: &str| Formula::parse(formula).unwrap().dbe();
+        assert_eq!(dbe("C6H12O6"), Ok(1.0));
         // implausible DBE value for a saturated compound
-        let formula = Formula::parse("C6H17O6").unwrap();
-        assert_eq!(formula.dbe(), -1.5);
+        assert_eq!(dbe("C6H17O6"), Ok(-1.5));
         // Multiple halogens
-        let formula = Formula::parse("C6H12F2Cl2").unwrap();
-        assert_eq!(formula.dbe(), -1.0);
+        assert_eq!(dbe("C6H12F2Cl2"), Ok(-1.0));
+        // Isotopes of the same element are separate atom counts and must all count.
+        assert_eq!(dbe("C23 13C1 H38"), Ok(6.0));
+        // 2H and 3H have their own symbols (D, T) but the valence of H.
+        assert_eq!(dbe("C6 H5 2H1"), dbe("C6H6"));
+        // Monovalent metals count like H; N and P like each other; S like O.
+        assert_eq!(dbe("C3H4O4Na"), Ok(1.5));
+        assert_eq!(dbe("C5H5N"), dbe("C5H5P"));
+        assert_eq!(dbe("C4H4S"), dbe("C4H4O"));
+        assert_eq!(dbe("C34H32N4Ni"), Err(UnknownValenceError { symbol: "Ni" }));
     }
 
     #[test]

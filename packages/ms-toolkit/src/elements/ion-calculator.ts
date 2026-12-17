@@ -125,7 +125,7 @@ export class MsIonCalculator extends HTMLElement {
     addSummaryRow("Parsed Formula:", formula);
     addSummaryRow("Mass:", result.mass.toFixed(6));
     addSummaryRow("m/z:", result.mass_to_charge?.toFixed(6) ?? "N/A");
-    addSummaryRow("DBE:", String(result.dbe));
+    addSummaryRow("DBE:", result.dbe === null ? "N/A" : String(result.dbe));
 
     const table = document.createElement("table");
     table.innerHTML =

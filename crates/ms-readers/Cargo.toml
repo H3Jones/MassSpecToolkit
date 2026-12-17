@@ -5,7 +5,12 @@ edition = "2024"
 
 [dependencies]
 ms-core = { path = "../ms-core" }
+thiserror = "2.0.21"
 
 [features]
-default = ["txt"]
+default = ["txt", "composer"]
 txt = []
+composer = []
+
+[dev-dependencies]
+insta = "1.49.0"
